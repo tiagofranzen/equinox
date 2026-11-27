@@ -129,6 +129,11 @@ pub struct App {
     pub update_snoozed: bool,
     /// Microphones where a Windows effect pack is running instead of the EQ.
     pub enh_blocked: Vec<String>,
+    /// Dragged layout while a splitter is held; saved to the settings on release.
+    pub graph_h: f32,
+    pub right_w: f32,
+    /// Snap the side bar back to its default width on the next frame.
+    pub sidebar_reset: bool,
     /// Ones already switched this run, so a setting that won't stick isn't fought over.
     enh_tried: std::collections::HashSet<String>,
     enh_rx: Option<Receiver<(String, Result<bool, String>)>>,
@@ -187,6 +192,8 @@ pub fn run(page: Option<&str>, after_update: bool) {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(sys::WINDOW_TITLE)
+            // Matches equinox.desktop, so the launcher, taskbar and window share one icon.
+            .with_app_id("equinox")
             .with_icon(icon)
             .with_inner_size([1240.0, 820.0])
             .with_min_inner_size([980.0, 680.0])
@@ -238,6 +245,9 @@ impl App {
             update_rx: None,
             update_snoozed: false,
             enh_blocked: Vec::new(),
+            sidebar_reset: false,
+            graph_h: st.settings.graph_h,
+            right_w: st.settings.right_w,
             enh_tried: Default::default(),
             enh_rx: None,
             mic_check_rx: None,
@@ -324,7 +334,8 @@ impl App {
 
     /// Ask GitHub whether there is a newer release.
     pub fn check_update(&mut self, ctx: &egui::Context, manual: bool) {
-        if matches!(self.update, UpdateState::Checking | UpdateState::Downloading(..)) {
+        // Releases are Windows executables; on Linux you rebuild from source.
+        if !cfg!(windows) || matches!(self.update, UpdateState::Checking | UpdateState::Downloading(..)) {
             return;
         }
         self.update = UpdateState::Checking;
@@ -899,6 +910,10 @@ impl App {
                     (Page::Automation, "Automation"),
                     (Page::Settings, "Settings"),
                 ] {
+                    // Microphone EQ and automation are Windows-only for now.
+                    if !cfg!(windows) && matches!(p, Page::Mic | Page::Automation) {
+                        continue;
+                    }
                     let sel = self.page == p;
                     let t = RichText::new(label).size(13.5).color(if sel { WHITE } else { DIM });
                     let resp = ui.add(egui::Button::new(if sel { t.family(semibold()) } else { t }).frame(false));
@@ -1001,6 +1016,11 @@ impl App {
         ui.horizontal_centered(|ui| {
             ui.add_space(14.0);
             let (dot, text) = match (&self.apo, self.hooked) {
+                (None, _) if !cfg!(windows) => (BAD, "Easy Effects not found".to_string()),
+                (Some(a), hooked) if !cfg!(windows) => (
+                    if hooked { GOOD } else { WARN },
+                    format!("{} · {}", a.version, if hooked { equinox::easyeffects::current_name() } else { "waiting for the first change".to_string() }),
+                ),
                 (None, _) => (BAD, "Equalizer APO not installed".to_string()),
                 (Some(a), false) => (WARN, format!("Equalizer APO {} · not loading equinox", a.version)),
                 (Some(a), true) => {
@@ -1150,11 +1170,20 @@ impl eframe::App for App {
             .show_separator_line(false)
             .show(ui, |ui| self.status_bar(ui));
         if self.page != Page::Mic {
-            egui::Panel::left("setups")
-                .exact_size(210.0)
+            let want = if self.st.settings.sidebar_w > 0.0 { self.st.settings.sidebar_w } else { 210.0 };
+            let range = if std::mem::take(&mut self.sidebar_reset) { 210.0..=210.0 } else { 150.0..=420.0 };
+            let panel = egui::Panel::left("setups")
+                .resizable(true)
+                .default_size(want)
+                .size_range(range)
                 .frame(egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, LINE)))
                 .show_separator_line(false)
                 .show(ui, |ui| self.setups_panel(ui));
+            // Remember the width once the drag is over.
+            let w = panel.response.rect.width();
+            if !ui.input(|i| i.pointer.any_down()) && (w - want).abs() > 0.5 {
+                self.st.settings.sidebar_w = w;
+            }
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             egui::Frame::new()

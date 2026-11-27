@@ -73,6 +73,17 @@ pub fn effective(state: &State, ctx: &Context) -> (State, Vec<u64>) {
     (s, active)
 }
 
+/// What a chain is called: its profile and/or correction, e.g. "Warm + SoloCast".
+pub fn eq_name(state: &State, chain: &Chain) -> Option<String> {
+    let profile = chain
+        .profile
+        .and_then(|id| state.profiles.iter().find(|p| p.id == id))
+        .map(|p| p.name.trim().to_string());
+    let correction = chain.correction.as_ref().map(|c| c.name.trim().to_string());
+    let parts: Vec<String> = profile.into_iter().chain(correction).filter(|s| !s.is_empty()).collect();
+    (!parts.is_empty()).then(|| parts.join(" + "))
+}
+
 /// A chain flattened to filters, with its preamp worked out.
 #[derive(Clone, Debug, Default)]
 pub struct Resolved {
@@ -208,23 +219,32 @@ pub struct Report {
 }
 
 /// Evaluate rules, render and write the Equalizer APO file (only if it changed).
-pub fn apply(state: &State, devices: &[AudioDevice], ctx: &Context) -> Report {
+pub fn apply(state: &State, #[cfg_attr(not(windows), allow(unused_variables))] devices: &[AudioDevice], ctx: &Context) -> Report {
     let (eff, active_rules) = effective(state, ctx);
     let mut rep = Report {
         active_rules,
         ..Default::default()
     };
     let Some(a) = apo::detect() else {
-        rep.error = Some("Equalizer APO is not installed".into());
+        rep.error = Some(if cfg!(windows) { "Equalizer APO is not installed" } else { "Easy Effects is not installed" }.into());
         return rep;
     };
     rep.hooked = a.hooked();
+    #[cfg(windows)]
     match a.write(&render(&eff, devices)) {
         Ok(w) => {
             rep.written = w;
             crate::effectpack::sync_name(&eff);
         }
         Err(e) => rep.error = Some(format!("can't write {}: {e}", a.our_file().display())),
+    }
+    #[cfg(not(windows))]
+    {
+        match crate::easyeffects::apply(&a.config, &eff) {
+            Ok(w) => rep.written = w,
+            Err(e) => rep.error = Some(format!("can't write the Easy Effects preset: {e}")),
+        }
+        rep.hooked = a.hooked();
     }
     rep.apo = Some(a);
     rep

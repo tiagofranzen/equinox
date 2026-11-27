@@ -2,15 +2,22 @@
 //! and it includes unplugged endpoints so per-device settings survive replugs).
 //! Outputs and microphones are the same kind of entry in two registry branches.
 
+#[cfg(windows)]
 use winreg::RegKey;
+#[cfg(windows)]
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 
+#[cfg(windows)]
 const AUDIO: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio";
+#[cfg(windows)]
 const P_NAME: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
+#[cfg(windows)]
 const P_IFACE: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6";
+#[cfg(windows)]
 const P_FORM: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0";
 
 /// Registry path of an endpoint branch: outputs (`Render`) or inputs (`Capture`).
+#[cfg(windows)]
 pub fn branch(capture: bool) -> String {
     format!(r"{AUDIO}\{}", if capture { "Capture" } else { "Render" })
 }
@@ -28,6 +35,7 @@ pub enum Form {
 }
 
 impl Form {
+    #[cfg(windows)]
     fn from_reg(v: u32) -> Form {
         match v {
             1 => Form::Speakers,
@@ -117,6 +125,7 @@ pub fn list_capture() -> Vec<AudioDevice> {
     read(true)
 }
 
+#[cfg(windows)]
 fn read(capture: bool) -> Vec<AudioDevice> {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let Ok(root) = hklm.open_subkey_with_flags(branch(capture), KEY_READ) else {
@@ -172,6 +181,7 @@ fn read(capture: bool) -> Vec<AudioDevice> {
 }
 
 /// The endpoint's effect chain references Equalizer APO's pre- or post-mix class.
+#[cfg(windows)]
 fn fx_has_apo(endpoint: &RegKey) -> bool {
     const CLSIDS: [&str; 2] = ["{eacd2258-fcac-4ff4-b36d-419e924a6d79}", "{ec1cc9ce-faed-4822-828a-82a81a6f018f}"];
     let Ok(fx) = endpoint.open_subkey_with_flags("FxProperties", KEY_READ) else {
@@ -181,6 +191,58 @@ fn fx_has_apo(endpoint: &RegKey) -> bool {
         let s = v.to_string().to_ascii_lowercase();
         CLSIDS.iter().any(|c| s.contains(c))
     })
+}
+
+/// Linux: the PipeWire/PulseAudio sinks (outputs) or sources (inputs, minus monitors),
+/// from `pactl`. `apo` means "Easy Effects processes this", which is true for all.
+#[cfg(not(windows))]
+fn read(capture: bool) -> Vec<AudioDevice> {
+    let kind = if capture { "sources" } else { "sinks" };
+    let default = if capture { crate::sys::default_input() } else { crate::sys::default_output() };
+    let Ok(out) = std::process::Command::new("pactl").args(["-f", "json", "list", kind]).output() else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    let mut devices: Vec<AudioDevice> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            let id = d["name"].as_str()?.to_string();
+            if capture && id.ends_with(".monitor") {
+                return None;
+            }
+            let name = d["description"].as_str().unwrap_or(&id).to_string();
+            let port = d["active_port"].as_str().unwrap_or("").to_ascii_lowercase();
+            let form = if capture {
+                Form::Microphone
+            } else if port.contains("headphone") {
+                Form::Headphones
+            } else if port.contains("headset") {
+                Form::Headset
+            } else if port.contains("hdmi") || port.contains("iec958") {
+                Form::Digital
+            } else if port.contains("speaker") {
+                Form::Speakers
+            } else {
+                Form::Other
+            };
+            Some(AudioDevice {
+                default: default.as_deref() == Some(id.as_str()),
+                id,
+                name,
+                interface: String::new(),
+                active: true,
+                form,
+                apo: true,
+                capture,
+            })
+        })
+        .collect();
+    devices.sort_by(|a, b| b.default.cmp(&a.default).then(a.label().cmp(&b.label())));
+    devices
 }
 
 /// Resolve user input to a device: "default", a GUID fragment or part of the name.

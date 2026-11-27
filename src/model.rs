@@ -344,6 +344,10 @@ pub struct Settings {
     pub fix_enhancements: bool,
     /// Look for a newer release when the app starts.
     pub auto_update: bool,
+    /// Layout the user dragged to, in points; 0 means the built-in default.
+    pub sidebar_w: f32,
+    pub graph_h: f32,
+    pub right_w: f32,
 }
 
 impl Default for Settings {
@@ -361,6 +365,9 @@ impl Default for Settings {
             monitor_volume: 1.0,
             fix_enhancements: true,
             auto_update: true,
+            sidebar_w: 0.0,
+            graph_h: 0.0,
+            right_w: 0.0,
         }
     }
 }
@@ -596,6 +603,35 @@ impl State {
         }
     }
 
+    /// How many starter output profiles are not in the list (by name).
+    pub fn missing_starter_presets(&self) -> usize {
+        crate::presets::builtin()
+            .iter()
+            .filter(|(name, ..)| !self.profiles_for(false).any(|p| p.name.eq_ignore_ascii_case(name)))
+            .count()
+    }
+
+    /// Bring back any starter output profile that was deleted (matched by name,
+    /// so renamed or edited ones are left alone). Returns the names added.
+    pub fn restore_starter_presets(&mut self) -> Vec<String> {
+        let mut added = Vec::new();
+        for (name, tone, bands) in crate::presets::builtin() {
+            if self.profiles_for(false).any(|p| p.name.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            let id = self.new_id();
+            self.profiles.push(Profile {
+                id,
+                name: name.to_string(),
+                tone,
+                bands,
+                mic: false,
+            });
+            added.push(name.to_string());
+        }
+        added
+    }
+
     /// Profiles for outputs (`mic == false`) or for microphones.
     pub fn profiles_for(&self, mic: bool) -> impl Iterator<Item = &Profile> {
         self.profiles.iter().filter(move |p| p.mic == mic)
@@ -808,4 +844,31 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn restores_only_what_was_deleted() {
+        let mut s = State::default();
+        assert!(s.restore_starter_presets().is_empty(), "nothing is missing on a fresh state");
+        assert_eq!(s.missing_starter_presets(), 0);
+
+        let id = s.find_profile("bass boost").unwrap();
+        s.delete_profile(id);
+        assert_eq!(s.missing_starter_presets(), 1);
+        let n = s.profiles.len();
+        assert_eq!(s.restore_starter_presets(), vec!["Bass Boost".to_string()]);
+        assert_eq!(s.profiles.len(), n + 1);
+        let p = s.profile(s.find_profile("bass boost").unwrap()).unwrap();
+        assert_eq!((p.tone.bass, p.tone.warmth), (6.0, 1.0));
+        assert!(s.restore_starter_presets().is_empty(), "a second call adds nothing");
+
+        // Matching is by name: a renamed starter profile counts as missing.
+        let warm = s.find_profile("warm").unwrap();
+        s.profile_mut(warm).unwrap().name = "My warm".into();
+        assert_eq!(s.restore_starter_presets(), vec!["Warm".to_string()]);
+    }
 }

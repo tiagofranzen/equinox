@@ -51,9 +51,38 @@ pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
+/// Linux: path of an installed font family, found through fontconfig. `None`
+/// when only a substitute is available (fc-match always answers with something).
+#[cfg(not(windows))]
+fn font_file(family: &str) -> Option<std::path::PathBuf> {
+    let out = std::process::Command::new("fc-match")
+        .args(["-f", "%{family}\n%{file}", family])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (found, file) = text.split_once('\n')?;
+    found
+        .split(',')
+        .any(|f| f.trim().eq_ignore_ascii_case(family))
+        .then(|| std::path::PathBuf::from(file.trim()))
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    // Symbols and emoji the bundled fonts lack (headphones, speaker, check marks...).
+    #[cfg(not(windows))]
+    for (i, family) in ["Noto Sans Symbols 2", "Noto Emoji", "Symbola", "Noto Sans Symbols", "DejaVu Sans"].iter().enumerate() {
+        if let Some(bytes) = font_file(family).and_then(|p| std::fs::read(p).ok()) {
+            let key = format!("fallback-{i}");
+            fonts.font_data.insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+            for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+                fonts.families.entry(fam).or_default().push(key.clone());
+            }
+        }
+    }
+    #[cfg(windows)]
     let dir = std::path::Path::new(r"C:\Windows\Fonts");
+    #[cfg(windows)]
     let mut load = |key: &str, files: &[&str]| -> bool {
         for f in files {
             if let Ok(bytes) = std::fs::read(dir.join(f)) {
@@ -63,10 +92,15 @@ pub fn install(ctx: &egui::Context) {
         }
         false
     };
-    let ui_font = load("ui", &["segoeui.ttf"]);
-    let semi = load("ui-semibold", &["seguisb.ttf", "segoeuib.ttf"]);
-    let mono = load("mono", &["CascadiaMono.ttf", "consola.ttf"]);
-    let symbols = load("symbols", &["seguisym.ttf"]);
+    #[cfg(windows)]
+    let (ui_font, semi, mono, symbols) = (
+        load("ui", &["segoeui.ttf"]),
+        load("ui-semibold", &["seguisb.ttf", "segoeuib.ttf"]),
+        load("mono", &["CascadiaMono.ttf", "consola.ttf"]),
+        load("symbols", &["seguisym.ttf"]),
+    );
+    #[cfg(not(windows))]
+    let (ui_font, semi, mono, symbols) = (false, false, false, false);
     let prop = fonts.families.entry(FontFamily::Proportional).or_default();
     if ui_font {
         prop.insert(0, "ui".into());

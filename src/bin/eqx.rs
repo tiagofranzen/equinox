@@ -243,6 +243,8 @@ enum ProfileCmd {
     Rm {
         profile: String,
     },
+    /// Bring back any deleted starter profile (Bass Boost, Warm, ...), original settings.
+    Restore,
 }
 
 #[derive(Subcommand)]
@@ -482,8 +484,12 @@ impl Ctx {
         let rep = engine::apply(&self.state, &self.devices, &ctx);
         if let Some(e) = rep.error {
             eprintln!("warning: {e}");
-        } else if !rep.hooked {
+        } else if !rep.hooked && cfg!(windows) {
             eprintln!("warning: Equalizer APO isn't loading equinox yet; run `eqx apo hook`");
+        }
+        // Easy Effects works on every output; the per-device checks below are Windows-only.
+        if cfg!(not(windows)) {
+            return Ok(());
         }
         if self.mic.is_none()
             && let Some(d) = self.devices.iter().find(|d| d.default)
@@ -946,12 +952,14 @@ fn status(c: &Ctx) -> Result<()> {
                 mode_name(eff.mode)
             );
             s += &match &apo {
+                Some(a) if cfg!(not(windows)) => format!("{} · preset '{}' {}\n", a.version, equinox::easyeffects::current_name(), if a.hooked() { "loaded ✓" } else { "not written yet" }),
+                None if cfg!(not(windows)) => "Easy Effects not found: install com.github.wwmm.easyeffects from Flathub\n".into(),
                 Some(a) if a.hooked() => format!("Equalizer APO {} · loading equinox ✓\n", a.version),
                 Some(a) => format!("Equalizer APO {} · NOT loading equinox (run `eqx apo hook`)\n", a.version),
                 None => "Equalizer APO not installed: https://sourceforge.net/projects/equalizerapo/\n".into(),
             };
             if let Some(d) = default {
-                s += &format!("Output: {}{}\n", d.label(), if d.apo { "" } else { "  (EQ not enabled there: `eqx apo enable default`)" });
+                s += &format!("Output: {}{}\n", d.label(), if d.apo || cfg!(not(windows)) { "" } else { "  (EQ not enabled there: `eqx apo enable default`)" });
             }
             s.push('\n');
             for (name, t) in &targets {
@@ -1129,6 +1137,14 @@ fn profile_cmd(c: &mut Ctx, cmd: ProfileCmd) -> Result<()> {
             let name = c.state.profile(id).unwrap().name.clone();
             c.state.delete_profile(id);
             format!("deleted '{name}'")
+        }
+        ProfileCmd::Restore => {
+            let added = c.state.restore_starter_presets();
+            if added.is_empty() {
+                "all starter profiles are already there".to_string()
+            } else {
+                format!("restored {}", added.join(", "))
+            }
         }
     };
     c.commit()?;
