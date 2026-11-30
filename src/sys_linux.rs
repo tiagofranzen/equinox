@@ -14,9 +14,8 @@ pub const APP_MUTEX: &str = "equinox-app";
 pub fn com_init() {}
 
 fn pactl(args: &[&str]) -> Option<String> {
-    let out = Command::new("pactl").args(args).output().ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !s.is_empty()).then_some(s)
+    let s = crate::proc::text(Command::new("pactl").args(args), crate::proc::QUICK)?.trim().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
 /// Name of the default sink.

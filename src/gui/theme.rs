@@ -21,8 +21,9 @@ pub const WARN: Color32 = Color32::from_rgb(255, 184, 77);
 pub const BAD: Color32 = Color32::from_rgb(255, 92, 92);
 pub const GOOD: Color32 = Color32::from_rgb(80, 230, 150);
 
-pub const ACCENTS: [[u8; 3]; 6] = [
+pub const ACCENTS: [[u8; 3]; 7] = [
     [125, 249, 255],
+    [76, 141, 255],
     [94, 240, 200],
     [180, 140, 255],
     [255, 120, 170],

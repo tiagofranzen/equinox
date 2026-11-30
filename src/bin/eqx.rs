@@ -15,6 +15,7 @@ use equinox::devices::{self, AudioDevice};
 use equinox::dsp;
 use equinox::engine::{self, Resolved};
 use equinox::eqtext;
+#[cfg(windows)]
 use equinox::miclib;
 use equinox::model::{Action, Band, Correction, FilterKind, Mode, Profile, State, Target, Tone, Trigger};
 use equinox::sys;
@@ -150,6 +151,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AutoEqCmd,
     },
+    #[cfg(windows)]
     /// Microphones: devices, the correction library, and hearing yourself.
     Mic {
         #[command(subcommand)]
@@ -166,24 +168,29 @@ enum Cmd {
         #[arg(short, long)]
         device: Option<String>,
     },
+    #[cfg(windows)]
     /// Automation rules.
     Rules {
         #[command(subcommand)]
         cmd: Option<RuleCmd>,
     },
+    #[cfg(windows)]
     /// Equalizer APO integration.
     Apo {
         #[command(subcommand)]
         cmd: ApoCmd,
     },
+    #[cfg(windows)]
     /// Start the tray agent at sign-in.
     Startup { state: OnOff },
+    #[cfg(windows)]
     /// The background tray agent (rules, hotkeys).
     Agent { action: AgentArg },
     /// Open the equinox window.
     Open,
     /// Re-write the Equalizer APO config from the saved state.
     Apply,
+    #[cfg(windows)]
     /// Install the latest release from GitHub (or just look with --check).
     Update {
         #[arg(long)]
@@ -277,6 +284,7 @@ enum AutoEqCmd {
     Refresh,
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum MicCmd {
     /// List input devices.
@@ -334,6 +342,7 @@ enum MicCmd {
     },
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum RuleCmd {
     List,
@@ -342,6 +351,7 @@ enum RuleCmd {
     Rm { rule: String },
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum ApoCmd {
     /// Installation and hook status.
@@ -367,6 +377,7 @@ enum ModeArg {
     PerDevice,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy, ValueEnum)]
 enum AgentArg {
     Start,
@@ -374,6 +385,7 @@ enum AgentArg {
     Status,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy, ValueEnum)]
 enum OnOff {
     On,
@@ -753,6 +765,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Autoeq { cmd } => autoeq_cmd(&mut c, cmd),
+        #[cfg(windows)]
         Cmd::Mic { cmd } => mic_cmd(&mut c, cmd),
         Cmd::Strength { percent, device } => {
             let t = c.target(&device, true)?;
@@ -786,8 +799,11 @@ fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+        #[cfg(windows)]
         Cmd::Rules { cmd } => rules_cmd(&mut c, cmd.unwrap_or(RuleCmd::List)),
+        #[cfg(windows)]
         Cmd::Apo { cmd } => apo_cmd(&c, cmd),
+        #[cfg(windows)]
         Cmd::Startup { state } => {
             sys::set_autostart(matches!(state, OnOff::On)).context("updating the Run key")?;
             if matches!(state, OnOff::On) {
@@ -799,6 +815,7 @@ fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+        #[cfg(windows)]
         Cmd::Agent { action } => {
             match action {
                 AgentArg::Start => {
@@ -828,6 +845,7 @@ fn run(cli: Cli) -> Result<()> {
             c.print(|| "applied".into(), || json!({"applied": true}));
             Ok(())
         }
+        #[cfg(windows)]
         Cmd::Update { check } => {
             let current = equinox::update::current_version();
             let Some(rel) = equinox::update::check().map_err(|e| anyhow!(e))? else {
@@ -1248,6 +1266,7 @@ fn autoeq_cmd(c: &mut Ctx, cmd: AutoEqCmd) -> Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn mic_cmd(c: &mut Ctx, cmd: MicCmd) -> Result<()> {
     // The microphone a subcommand is about: -d, else --mic, else the default input.
     let which = |c: &Ctx, device: Option<String>| device.or(c.mic.clone()).unwrap_or_else(|| "default".into());
@@ -1451,6 +1470,7 @@ fn mic_cmd(c: &mut Ctx, cmd: MicCmd) -> Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn find_rule(s: &State, q: &str) -> Result<usize> {
     let q = q.to_lowercase();
     s.rules
@@ -1460,6 +1480,7 @@ fn find_rule(s: &State, q: &str) -> Result<usize> {
         .ok_or_else(|| anyhow!("no rule matches '{q}'"))
 }
 
+#[cfg(windows)]
 fn rules_cmd(c: &mut Ctx, cmd: RuleCmd) -> Result<()> {
     match cmd {
         RuleCmd::List => {
@@ -1495,6 +1516,7 @@ fn rules_cmd(c: &mut Ctx, cmd: RuleCmd) -> Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn set_rule(c: &mut Ctx, rule: &str, enable: Option<bool>) -> Result<()> {
     let i = find_rule(&c.state, rule)?;
     let name = c.state.rules[i].name.clone();
@@ -1546,6 +1568,7 @@ pub fn rule_text(s: &State, devices: &[AudioDevice], r: &equinox::model::Rule) -
     format!("{when}: {what}")
 }
 
+#[cfg(windows)]
 fn apo_cmd(c: &Ctx, cmd: ApoCmd) -> Result<()> {
     if let ApoCmd::Install = cmd {
         if apo::detect().is_some() {
@@ -1616,6 +1639,7 @@ fn apo_cmd(c: &Ctx, cmd: ApoCmd) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn apo_setup_cmd(c: &Ctx, names: &[String], enable: bool) -> Result<()> {
     // Outputs first, then microphones ("default" is the default output; --mic picks a microphone).
     let mut ids = Vec::new();

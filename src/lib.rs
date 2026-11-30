@@ -15,6 +15,8 @@ pub mod engine;
 pub mod enhance;
 #[cfg(not(windows))]
 pub mod easyeffects;
+#[cfg(not(windows))]
+pub mod proc;
 pub mod eqtext;
 pub mod fetch;
 pub mod icon;

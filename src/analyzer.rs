@@ -230,7 +230,16 @@ fn capture_loop(source: Source, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>) {
             if let Some(mut out) = child.stdout.take() {
                 let mut buf = [0u8; 4096];
                 let mut carry: Vec<u8> = Vec::new();
+                // `@DEFAULT_MONITOR@` is resolved once, so restart when the default output changes.
+                let sink = crate::sys::default_output();
+                let mut checked = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
+                    if matches!(source, Source::Output) && checked.elapsed() > Duration::from_secs(2) {
+                        checked = Instant::now();
+                        if crate::sys::default_output() != sink {
+                            break;
+                        }
+                    }
                     let Ok(n) = out.read(&mut buf) else { break };
                     if n == 0 {
                         break;
@@ -238,8 +247,8 @@ fn capture_loop(source: Source, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>) {
                     carry.extend_from_slice(&buf[..n]);
                     let whole = carry.len() / 4 * 4;
                     if let Ok(mut r) = ring.lock() {
-                        for c in carry[..whole].chunks_exact(4) {
-                            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        for c in carry[..whole].as_chunks::<4>().0 {
+                            let v = f32::from_le_bytes(*c);
                             let p = r.pos;
                             r.buf[p] = v;
                             r.pos = (p + 1) % N;

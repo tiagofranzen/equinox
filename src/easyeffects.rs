@@ -3,7 +3,7 @@
 //! Flatpak and the native package; the Flatpak is preferred when installed.
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde_json::{Map, Value, json};
 
@@ -40,12 +40,7 @@ fn data_dir(flavor: Flavor) -> PathBuf {
 }
 
 fn has_flatpak() -> bool {
-    Command::new("flatpak")
-        .args(["info", FLATPAK_ID])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    crate::proc::output(Command::new("flatpak").args(["info", FLATPAK_ID]), crate::proc::QUICK).is_some()
 }
 
 fn has_native() -> bool {
@@ -84,23 +79,26 @@ fn command(flavor: Flavor) -> Command {
     }
 }
 
-/// Ask a running Easy Effects to load a preset. Starts it if it isn't running.
+/// Ask Easy Effects to load a preset (it starts if it isn't running). Runs in the
+/// background, one load at a time and in order, so quick changes can't overlap
+/// and leave a half-applied preset. A load that hangs is killed after 20 s.
 pub fn load(flavor: Flavor, name: &str) -> std::io::Result<()> {
-    command(flavor)
-        .args(["-l", name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
+    static ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let mut cmd = command(flavor);
+    cmd.args(["-l", name]);
+    std::thread::Builder::new().name("easyeffects-load".into()).spawn(move || {
+        let _turn = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        crate::proc::output(&mut cmd, std::time::Duration::from_secs(20));
+    })?;
+    Ok(())
 }
 
 pub fn version(flavor: Flavor) -> String {
-    let out = match flavor {
-        Flavor::Flatpak => Command::new("flatpak").args(["info", FLATPAK_ID]).output(),
-        Flavor::Native => Command::new("easyeffects").arg("--version").output(),
-    };
-    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let text = match flavor {
+        Flavor::Flatpak => crate::proc::text(Command::new("flatpak").args(["info", FLATPAK_ID]), crate::proc::QUICK),
+        Flavor::Native => crate::proc::text(Command::new("easyeffects").arg("--version"), crate::proc::QUICK),
+    }
+    .unwrap_or_default();
     let v = text
         .lines()
         .find_map(|l| l.trim().strip_prefix("Version:").map(|v| v.trim().to_string()))
@@ -231,6 +229,15 @@ pub fn file(dir: &std::path::Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.json"))
 }
 
+/// Write through a temp file and a rename, so Easy Effects never reads half a preset.
+fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// Write the state as an Easy Effects preset and load it when something changed.
 /// Returns whether anything was written or renamed.
 pub fn apply(dir: &std::path::Path, state: &State) -> std::io::Result<bool> {
@@ -240,11 +247,11 @@ pub fn apply(dir: &std::path::Path, state: &State) -> std::io::Result<bool> {
     if same && previous == name {
         return Ok(false);
     }
-    std::fs::write(&path, json)?;
+    write_atomic(&path, &json)?;
     if previous != name {
         let _ = std::fs::remove_file(file(dir, &previous));
         let _ = std::fs::create_dir_all(crate::paths::dir());
-        std::fs::write(marker(), &name)?;
+        write_atomic(&marker(), &name)?;
     }
     if let Some(f) = flavor() {
         let _ = load(f, &name);

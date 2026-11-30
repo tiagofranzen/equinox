@@ -102,6 +102,23 @@ That's it. On first launch equinox also turns on **Start with Windows**: it copi
 
 To EQ more outputs or a microphone later, click **Choose devices…** (Equalizer page banner or Settings).
 
+## Linux
+
+On Linux equinox drives [Easy Effects](https://github.com/wwmm/easyeffects) instead of Equalizer APO. It writes your setup as an Easy Effects output preset named **Equinox — \<profile\>** and loads it, so the EQ applies to everything you play, and the spectrum reads what is playing from PipeWire/PulseAudio.
+
+**Needs:** Easy Effects (Flatpak `com.github.wwmm.easyeffects` or a native install), `pactl` and `parec` (PipeWire's Pulse compatibility or PulseAudio).
+
+```sh
+packaging/linux/install.sh              # builds, installs to ~/.local, adds a launcher
+packaging/linux/install.sh --uninstall  # removes it; settings in ~/.config/equinox stay
+```
+
+**What works:** profiles and setups, simple and parametric EQ, headphone corrections from AutoEq, preamp, balance, the live spectrum, the `eqx` command line.
+
+**What doesn't (Windows only):** per-device chains and automation rules, microphone EQ, the tray agent, hotkeys, self-update. One sound is applied to the default output.
+
+Notes: Easy Effects has 32 EQ bands, so very large profiles are cut to fit. equinox only writes its own preset file and never touches your other presets. Settings live in `~/.config/equinox`; the preset is in Easy Effects' data folder (Settings → Easy Effects shows the path and has **Reapply**).
+
 ## Using equinox
 
 ### The graph
@@ -240,6 +257,8 @@ equinox.exe / eqx.exe ──► %APPDATA%\equinox\state.json   (profiles, device
 3. Uninstall Equalizer APO from Windows settings if you no longer need it.
 
 ## Build from source
+
+On Linux: `cargo build --release` (needs a recent Rust and the usual X11/Wayland libraries); see [Linux](#linux) to install.
 
 ```powershell
 git clone https://github.com/visiuun/equinox

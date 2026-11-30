@@ -199,10 +199,11 @@ fn fx_has_apo(endpoint: &RegKey) -> bool {
 fn read(capture: bool) -> Vec<AudioDevice> {
     let kind = if capture { "sources" } else { "sinks" };
     let default = if capture { crate::sys::default_input() } else { crate::sys::default_output() };
-    let Ok(out) = std::process::Command::new("pactl").args(["-f", "json", "list", kind]).output() else {
+    let mut cmd = std::process::Command::new("pactl");
+    let Some(out) = crate::proc::output(cmd.args(["-f", "json", "list", kind]), crate::proc::QUICK) else {
         return Vec::new();
     };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out) else {
         return Vec::new();
     };
     let mut devices: Vec<AudioDevice> = v
