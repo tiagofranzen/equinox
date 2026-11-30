@@ -131,10 +131,20 @@ pub fn set_autostart(on: bool) -> std::io::Result<()> {
     if let Some(dir) = f.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let exe = std::env::current_exe()?;
+    // The installed copy outlives a build folder, so prefer it when it exists.
+    let installed = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/eqx")).filter(|p| p.is_file());
+    let eqx = match installed {
+        Some(p) => p,
+        None => std::env::current_exe()?.with_file_name("eqx"),
+    };
+    // The window stays closed: `eqx reload` just starts Easy Effects with the equinox preset,
+    // after a short wait for the audio server to come up.
     std::fs::write(
         f,
-        format!("[Desktop Entry]\nType=Application\nName=equinox\nExec={}\nX-GNOME-Autostart-enabled=true\n", exe.display()),
+        format!(
+            "[Desktop Entry]\nType=Application\nName=equinox EQ at login\nExec=sh -c 'sleep 5; exec \"{}\" reload'\nX-GNOME-Autostart-enabled=true\n",
+            eqx.display()
+        ),
     )
 }
 
@@ -143,8 +153,9 @@ pub fn install_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
 }
 
+/// Keeps the autostart entry pointing at a program that still exists.
 pub fn refresh_install() -> std::io::Result<()> {
-    Ok(())
+    if autostart_enabled() { set_autostart(true) } else { Ok(()) }
 }
 
 pub fn stop_agent() {}

@@ -79,17 +79,22 @@ fn command(flavor: Flavor) -> Command {
     }
 }
 
-/// Ask Easy Effects to load a preset (it starts if it isn't running). Runs in the
-/// background, one load at a time and in order, so quick changes can't overlap
-/// and leave a half-applied preset. A load that hangs is killed after 20 s.
-pub fn load(flavor: Flavor, name: &str) -> std::io::Result<()> {
+/// Ask Easy Effects to load a preset (it starts if it isn't running) and wait for it,
+/// one load at a time so quick changes can't overlap. A load that hangs is killed after 20 s.
+pub fn load_wait(flavor: Flavor, name: &str) {
     static ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ORDER.lock().unwrap_or_else(|e| e.into_inner());
     let mut cmd = command(flavor);
     cmd.args(["-l", name]);
-    std::thread::Builder::new().name("easyeffects-load".into()).spawn(move || {
-        let _turn = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        crate::proc::output(&mut cmd, std::time::Duration::from_secs(20));
-    })?;
+    crate::proc::output(&mut cmd, std::time::Duration::from_secs(20));
+}
+
+/// [`load_wait`] in the background, for the app.
+pub fn load(flavor: Flavor, name: &str) -> std::io::Result<()> {
+    let name = name.to_string();
+    std::thread::Builder::new()
+        .name("easyeffects-load".into())
+        .spawn(move || load_wait(flavor, &name))?;
     Ok(())
 }
 

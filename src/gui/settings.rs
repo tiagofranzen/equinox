@@ -17,7 +17,7 @@ impl App {
 
             section(ui, "General", |ui| {
                 let mut on = self.autostart;
-                if switch_row(ui, &mut on, self.accent, "Start with Windows", "Runs the tray agent at sign-in. Equalizer APO keeps the EQ applied even without it.") {
+                if switch_row(ui, &mut on, self.accent, if cfg!(windows) { "Start with Windows" } else { "Apply EQ at login" }, if cfg!(windows) { "Runs the tray agent at sign-in. Equalizer APO keeps the EQ applied even without it." } else { "Starts Easy Effects with your equinox preset when you log in. The equinox window stays closed." }) {
                     match sys::set_autostart(on) {
                         Ok(()) => {
                             self.autostart = sys::autostart_enabled();
@@ -68,6 +68,19 @@ impl App {
                 let mut b = self.st.settings.band_curves;
                 if switch_row(ui, &mut b, self.accent, "Show each band's shape", "Faint per-band curves in the graph.") {
                     self.st.settings.band_curves = b;
+                }
+                let mut pr = self.st.settings.preferred_range;
+                if switch_row(ui, &mut pr, self.accent, "Harman target and range", "Shows the Harman target and the range most listeners like behind the graph (bass up to +6 dB or down 3 dB; mids and treble about ±2-3 dB, a rough guess). With a headphone correction applied, the white line is roughly what you hear: the target plus your profile.") {
+                    self.st.settings.preferred_range = pr;
+                }
+                if self.st.settings.preferred_range {
+                    let mut ie = self.st.settings.target_in_ear;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Target for").color(TEXT));
+                        if segmented(ui, &mut ie, &[(false, "Headphones"), (true, "Earphones")], self.accent) {
+                            self.st.settings.target_in_ear = ie;
+                        }
+                    });
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {

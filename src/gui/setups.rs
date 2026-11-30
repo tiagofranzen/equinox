@@ -25,7 +25,7 @@ impl App {
         let mut act = None;
         ui.horizontal_wrapped(|ui| {
             ui.add_space(8.0);
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing = vec2(14.0, 8.0);
             let icon = |ui: &mut Ui, glyph: &str, tip: &str| flat(ui, RichText::new(glyph).size(15.0).color(DIM)).on_hover_text(tip).clicked();
             let text_btn = |ui: &mut Ui, label: &str, tip: &str| flat(ui, RichText::new(label).size(12.5).color(DIM)).on_hover_text(tip).clicked();
             if icon(ui, "+", "Save the current sound as a new setup") {

@@ -299,13 +299,15 @@ impl App {
         app.load_miclib(ctx);
         app.compute_suggestions();
         if first_run {
-            // Starting with Windows is the default; Settings turns it off.
-            match sys::set_autostart(true) {
-                Ok(()) => {
-                    app.autostart = true;
-                    app.notify("equinox will start with Windows (change in Settings)", false);
+            // Starting with Windows is the default there; on Linux it is opt-in.
+            if cfg!(windows) {
+                match sys::set_autostart(true) {
+                    Ok(()) => {
+                        app.autostart = true;
+                        app.notify("equinox will start with Windows (change in Settings)", false);
+                    }
+                    Err(e) => app.notify(format!("couldn't set up autostart: {e}"), true),
                 }
-                Err(e) => app.notify(format!("couldn't set up start with Windows: {e}"), true),
             }
             app.st.settings.setup_done = true;
             app.applied = app.st.clone();

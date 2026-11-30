@@ -194,6 +194,59 @@ impl App {
             db += 1.0;
         }
 
+        if self.st.settings.preferred_range {
+            let fill = Color32::from_rgba_unmultiplied(90, 140, 255, 22);
+            let edge = Stroke::new(1.0, Color32::from_rgba_unmultiplied(90, 140, 255, 40));
+            let steps = 96;
+            let in_ear = self.st.settings.target_in_ear;
+            let at = |i: usize| {
+                let f = F_MIN * (F_MAX / F_MIN).powf(i as f32 / steps as f32);
+                let (lo, hi) = preferred_range(f);
+                let t = harman(f, in_ear);
+                (map.x(f), map.y(t + lo), map.y(t + hi))
+            };
+            let mut prev = at(0);
+            for i in 1..=steps {
+                let cur = at(i);
+                let quad = vec![pos2(prev.0, prev.2), pos2(cur.0, cur.2), pos2(cur.0, cur.1), pos2(prev.0, prev.1)];
+                painter.with_clip_rect(plot).add(egui::Shape::convex_polygon(quad, fill, Stroke::NONE));
+                for (a, b) in [(prev.2, cur.2), (prev.1, cur.1)] {
+                    painter.with_clip_rect(plot).line_segment([pos2(prev.0, a), pos2(cur.0, b)], edge);
+                }
+                prev = cur;
+            }
+            let center: Vec<Pos2> = (0..=steps)
+                .map(|i| {
+                    let f = F_MIN * (F_MAX / F_MIN).powf(i as f32 / steps as f32);
+                    pos2(map.x(f), map.y(harman(f, in_ear)))
+                })
+                .collect();
+            painter
+                .with_clip_rect(plot)
+                .add(egui::Shape::line(center, Stroke::new(1.2, Color32::from_rgba_unmultiplied(110, 160, 255, 110))));
+            painter.text(
+                pos2(plot.right() - 6.0, plot.top() + 10.0),
+                Align2::RIGHT_CENTER,
+                if in_ear { "Harman in-ear target and range" } else { "Harman over-ear target and range" },
+                FontId::proportional(10.5),
+                Color32::from_rgba_unmultiplied(110, 160, 255, 150),
+            );
+            // With a headphone correction the sound lands on the target plus your profile.
+            if has_corr {
+                let s = self.st.chain(&self.target).strength;
+                let undo = if s > 0.05 { 1.0 / s - 1.0 } else { 0.0 };
+                let heard: Vec<Pos2> = self
+                    .freqs
+                    .iter()
+                    .zip(prof.iter().zip(corr))
+                    .map(|(&f, (&p, &c))| pos2(map.x(f), map.y(harman(f, in_ear) + p - c * undo)))
+                    .collect();
+                painter
+                    .with_clip_rect(plot)
+                    .add(egui::Shape::line(heard, Stroke::new(1.6, Color32::from_rgba_unmultiplied(235, 235, 240, 200))));
+            }
+        }
+
         if !self.spectrum.is_empty() {
             let sf = spectrum_freqs();
             let pts: Vec<Pos2> = sf
@@ -592,6 +645,53 @@ impl App {
 }
 
 /// Snap to sensible precision: 1 Hz below 1 kHz, 10 Hz above.
+const HARMAN_F: [f32; 31] = [
+    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0,
+    1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0,
+];
+/// Harman over-ear 2018 target, dB relative to 1 kHz (AutoEq's data).
+const HARMAN_OE: [f32; 31] = [
+    3.9, 4.0, 3.9, 3.7, 3.3, 2.7, 2.0, 1.0, -0.1, -1.2, -2.0, -2.0, -1.5, -1.1, -0.8, -0.5, -0.2, 0.0, 0.8, 2.7, 5.3, 7.4, 8.5,
+    8.2, 6.4, 4.7, 2.4, -0.7, -5.0, -9.2, -22.9,
+];
+/// Harman in-ear 2019 target, dB relative to 1 kHz (AutoEq's data).
+const HARMAN_IE: [f32; 31] = [
+    7.6, 7.7, 7.7, 7.4, 6.7, 5.5, 4.2, 2.8, 1.4, 0.1, -1.0, -1.6, -1.7, -1.6, -1.4, -1.1, -0.6, 0.0, 1.1, 3.1, 5.8, 8.3, 9.4,
+    8.9, 7.7, 6.4, 3.6, -0.8, -5.4, -10.2, -20.6,
+];
+
+/// The Harman target at `f`, dB relative to 1 kHz.
+fn harman(f: f32, in_ear: bool) -> f32 {
+    let t = if in_ear { &HARMAN_IE } else { &HARMAN_OE };
+    let i = HARMAN_F.iter().position(|&x| x >= f).unwrap_or(HARMAN_F.len() - 1).max(1);
+    let (a, b) = (HARMAN_F[i - 1], HARMAN_F[i]);
+    let k = ((f / a).ln() / (b / a).ln()).clamp(0.0, 1.0);
+    t[i - 1] + (t[i] - t[i - 1]) * k
+}
+
+/// The range of tuning listeners liked, in dB around the Harman target. Below 300 Hz it comes from Harman's listener
+/// groups: most sit on the target, some want up to +6 dB more bass, some about
+/// 3 dB less. Above that the width is a rough guess (no published figure).
+fn preferred_range(f: f32) -> (f32, f32) {
+    const T: [(f32, f32, f32); 11] = [
+        (20.0, -3.0, 6.0),
+        (50.0, -3.0, 6.0),
+        (100.0, -3.0, 6.0),
+        (200.0, -3.0, 5.0),
+        (300.0, -2.5, 4.0),
+        (500.0, -2.0, 2.5),
+        (1000.0, -2.0, 2.0),
+        (2000.0, -2.0, 2.0),
+        (5000.0, -2.5, 2.5),
+        (10000.0, -3.0, 3.0),
+        (20000.0, -3.0, 3.0),
+    ];
+    let i = T.iter().position(|t| t.0 >= f).unwrap_or(T.len() - 1).max(1);
+    let (a, b) = (T[i - 1], T[i]);
+    let t = ((f / a.0).ln() / (b.0 / a.0).ln()).clamp(0.0, 1.0);
+    (a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
+}
+
 fn round_freq(f: f32) -> f32 {
     if f >= 1000.0 {
         (f / 10.0).round() * 10.0

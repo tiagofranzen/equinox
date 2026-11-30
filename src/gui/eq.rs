@@ -635,6 +635,7 @@ impl App {
                     }
                 }
             });
+        ui.spacing_mut().item_spacing.x = 16.0;
         let icon = |ui: &mut Ui, glyph: &str, tip: &str| flat(ui, RichText::new(glyph).size(15.0).color(DIM)).on_hover_text(tip).clicked();
         let text_btn =
             |ui: &mut Ui, label: &str, tip: &str| flat(ui, RichText::new(label).size(12.5).color(DIM)).on_hover_text(tip).clicked();
@@ -918,6 +919,7 @@ impl App {
                 Some(c) => {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 16.0;
                             if flat(ui, RichText::new("Remove").size(12.0).color(DIM)).clicked() {
                                 self.st.chain_mut(&self.target).correction = None;
                             }

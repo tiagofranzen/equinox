@@ -186,6 +186,9 @@ enum Cmd {
     #[cfg(windows)]
     /// The background tray agent (rules, hotkeys).
     Agent { action: AgentArg },
+    /// Start Easy Effects with the equinox preset (what the login entry runs).
+    #[cfg(not(windows))]
+    Reload,
     /// Open the equinox window.
     Open,
     /// Re-write the Equalizer APO config from the saved state.
@@ -834,6 +837,14 @@ fn run(cli: Cli) -> Result<()> {
                 || format!("agent: {}", if running { "running" } else { "stopped" }),
                 || json!({"running": running}),
             );
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        Cmd::Reload => {
+            c.commit()?;
+            let flavor = equinox::easyeffects::flavor().ok_or_else(|| anyhow!("Easy Effects is not installed"))?;
+            equinox::easyeffects::load_wait(flavor, &equinox::easyeffects::current_name());
+            c.print(|| "loaded".into(), || json!({"loaded": true}));
             Ok(())
         }
         Cmd::Open => {

@@ -331,6 +331,10 @@ pub struct Settings {
     pub level_matched_bypass: bool,
     pub analyzer: bool,
     pub band_curves: bool,
+    /// Shade the range of tuning most listeners like behind the graph.
+    pub preferred_range: bool,
+    /// The target is the in-ear one (earphones) rather than over-ear (headphones).
+    pub target_in_ear: bool,
     /// Extra safety margin on top of the auto preamp, dB.
     pub headroom: f32,
     pub accent: [u8; 3],
@@ -358,6 +362,8 @@ impl Default for Settings {
             level_matched_bypass: true,
             analyzer: true,
             band_curves: true,
+            preferred_range: true,
+            target_in_ear: false,
             headroom: 0.0,
             accent: [125, 249, 255],
             advanced: false,
