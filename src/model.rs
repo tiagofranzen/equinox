@@ -270,6 +270,9 @@ pub struct DeviceEntry {
     /// AutoEq suggestion the user dismissed, so it isn't offered again.
     #[serde(default)]
     pub dismissed_suggestion: Option<String>,
+    /// For microphones: the saved setup this chain follows.
+    #[serde(default)]
+    pub active_setup: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,6 +376,9 @@ pub struct Setup {
     pub id: u64,
     pub name: String,
     pub chain: Chain,
+    /// A microphone (input) setup rather than an output one.
+    #[serde(default)]
+    pub mic: bool,
 }
 
 /// File form of a [`Setup`] for import and export.
@@ -383,6 +389,8 @@ pub struct SetupFile {
     pub chain: Chain,
     #[serde(default)]
     pub profile: Option<Profile>,
+    #[serde(default)]
+    pub mic: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -470,30 +478,46 @@ impl State {
         id
     }
 
-    fn unique_setup_name(&self, base: &str) -> String {
+    fn unique_setup_name(&self, base: &str, mic: bool) -> String {
         let base = if base.trim().is_empty() { "Setup" } else { base.trim() };
         let mut name = base.to_string();
         let mut n = 2;
-        while self.setups.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+        while self.setups.iter().any(|x| x.mic == mic && x.name.eq_ignore_ascii_case(&name)) {
             name = format!("{base} {n}");
             n += 1;
         }
         name
     }
 
-    /// Save the current global chain as a new setup and make it the active one.
-    pub fn add_setup(&mut self, name: &str) -> u64 {
+    /// The setup `target` (the global output chain or a microphone) follows.
+    pub fn active_setup_for(&self, target: &Target) -> Option<u64> {
+        match target {
+            Target::Mic(id) => self.mic(id).and_then(|d| d.active_setup),
+            _ => self.active_setup,
+        }
+    }
+
+    fn set_active_setup(&mut self, target: &Target, id: Option<u64>) {
+        match target {
+            Target::Mic(m) => self.mic_mut(m, "").active_setup = id,
+            _ => self.active_setup = id,
+        }
+    }
+
+    /// Save the target's current chain as a new setup and make it the active one.
+    pub fn add_setup(&mut self, target: &Target, name: &str) -> u64 {
         let id = self.new_id();
-        let name = self.unique_setup_name(name);
-        let chain = self.global.clone();
-        self.setups.push(Setup { id, name, chain });
-        self.active_setup = Some(id);
+        let mic = target.is_mic();
+        let name = self.unique_setup_name(name, mic);
+        let chain = self.chain(target).clone();
+        self.setups.push(Setup { id, name, chain, mic });
+        self.set_active_setup(target, Some(id));
         id
     }
 
     /// Copy a saved setup, including its own copy of the profile so the two
     /// can be edited apart, and switch to the copy.
-    pub fn duplicate_setup(&mut self, id: u64) -> Option<u64> {
+    pub fn duplicate_setup(&mut self, target: &Target, id: u64) -> Option<u64> {
         let src = self.setups.iter().find(|x| x.id == id)?.clone();
         let mut chain = src.chain;
         if let Some(p) = chain.profile.and_then(|p| self.profile(p)).cloned() {
@@ -503,9 +527,9 @@ impl State {
             chain.profile = Some(pid);
         }
         let nid = self.new_id();
-        let name = self.unique_setup_name(&format!("{} copy", src.name));
-        self.setups.push(Setup { id: nid, name, chain });
-        self.apply_setup(nid);
+        let name = self.unique_setup_name(&format!("{} copy", src.name), src.mic);
+        self.setups.push(Setup { id: nid, name, chain, mic: src.mic });
+        self.apply_setup(target, nid);
         Some(nid)
     }
 
@@ -518,33 +542,45 @@ impl State {
             name: x.name.clone(),
             chain: x.chain.clone(),
             profile,
+            mic: x.mic,
         };
         serde_json::to_string_pretty(&file).ok()
     }
 
-    /// Add a setup from [`export_setup`](Self::export_setup) output and switch to it.
-    pub fn import_setup(&mut self, text: &str) -> Result<u64, String> {
+    /// Add a setup from [`export_setup`](Self::export_setup) output and switch
+    /// `target` to it. A file of the other kind (output vs. microphone) is
+    /// rejected.
+    pub fn import_setup(&mut self, target: &Target, text: &str) -> Result<u64, String> {
         let f: SetupFile = serde_json::from_str(text).map_err(|_| "that isn't an equinox setup file".to_string())?;
+        let mic = target.is_mic();
+        if f.mic != mic {
+            return Err(if f.mic {
+                "that's a microphone setup. Import it on the Input EQ page".to_string()
+            } else {
+                "that's an output setup. Import it on the Output EQ page".to_string()
+            });
+        }
         let mut chain = f.chain;
         chain.profile = None;
         if let Some(p) = f.profile {
             let pid = self.new_id();
             let name = self.unique_name(&p.name);
-            self.profiles.push(Profile { id: pid, name, mic: false, ..p });
+            self.profiles.push(Profile { id: pid, name, mic, ..p });
             chain.profile = Some(pid);
         }
         let id = self.new_id();
-        let name = self.unique_setup_name(&f.name);
-        self.setups.push(Setup { id, name, chain });
-        self.apply_setup(id);
+        let name = self.unique_setup_name(&f.name, mic);
+        self.setups.push(Setup { id, name, chain, mic });
+        self.apply_setup(target, id);
         Ok(id)
     }
 
-    /// Switch the global chain to a saved setup.
-    pub fn apply_setup(&mut self, id: u64) {
-        if let Some(x) = self.setups.iter().find(|x| x.id == id) {
-            self.global = x.chain.clone();
-            self.active_setup = Some(id);
+    /// Switch `target` to a saved setup.
+    pub fn apply_setup(&mut self, target: &Target, id: u64) {
+        if let Some(x) = self.setups.iter().find(|x| x.id == id && x.mic == target.is_mic()) {
+            let chain = x.chain.clone();
+            *self.chain_mut(target) = chain;
+            self.set_active_setup(target, Some(id));
         }
     }
 
@@ -553,19 +589,10 @@ impl State {
         if self.active_setup == Some(id) {
             self.active_setup = None;
         }
-    }
-
-    /// Write edits to the global chain back into the active setup, so a setup
-    /// always holds what it sounds like now.
-    pub fn sync_setup(&mut self) {
-        let Some(id) = self.active_setup else { return };
-        match self.setups.iter_mut().find(|x| x.id == id) {
-            Some(x) => {
-                if x.chain != self.global {
-                    x.chain = self.global.clone();
-                }
+        for m in &mut self.mics {
+            if m.active_setup == Some(id) {
+                m.active_setup = None;
             }
-            None => self.active_setup = None,
         }
     }
 
@@ -619,6 +646,7 @@ impl State {
             follow_global: false,
             chain: Chain::FLAT,
             dismissed_suggestion: None,
+            active_setup: None,
         });
         self.mics.last_mut().unwrap()
     }
@@ -646,6 +674,7 @@ impl State {
             follow_global: true,
             chain: self.global.clone(),
             dismissed_suggestion: None,
+            active_setup: None,
         });
         self.devices.last_mut().unwrap()
     }

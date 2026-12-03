@@ -49,9 +49,28 @@ impl App {
 
         let avail = ui.available_height();
         // The microphone's Input card has two more rows than the Output card.
-        let graph_h = (avail - if mic { 336.0 } else { 318.0 }).clamp(220.0, 560.0);
+        let auto_h = (avail - if mic { 336.0 } else { 318.0 }).clamp(220.0, 560.0);
+        let max_h = (avail - 200.0).max(160.0);
+        let graph_h = (auto_h + self.graph_adjust).clamp(160.0, max_h);
         self.graph(ui, graph_h);
-        ui.add_space(12.0);
+        // Drag handle under the graph to resize it.
+        let w = ui.available_width();
+        let (grip, resp) = ui.allocate_exact_size(vec2(w, 10.0), egui::Sense::drag());
+        if resp.dragged() {
+            self.graph_adjust = (graph_h + resp.drag_delta().y).clamp(160.0, max_h) - auto_h;
+        }
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        if resp.double_clicked() {
+            self.graph_adjust = 0.0;
+        }
+        let c = if resp.hovered() || resp.dragged() { self.accent } else { LINE };
+        ui.painter().line_segment(
+            [grip.center() - vec2(18.0, 0.0), grip.center() + vec2(18.0, 0.0)],
+            Stroke::new(2.0, c),
+        );
+        ui.add_space(2.0);
 
         let right_w = 344.0;
         let h = ui.available_height();
@@ -534,6 +553,35 @@ impl App {
                 }
             });
         });
+        // Unsaved-edit strip for the profile being edited.
+        if let Some(id) = pid
+            && let Some(cur) = self.st.profile(id).cloned()
+        {
+            let base = self.profile_base.entry(id).or_insert_with(|| cur.clone()).clone();
+            if base.tone != cur.tone || base.bands != cur.bands {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("\u{25CF} \"{}\" has unsaved changes", cur.name)).size(12.5).color(WARN));
+                    if flat(ui, RichText::new("Save").size(12.5).color(self.accent))
+                        .on_hover_text("Keep these changes in the profile")
+                        .clicked()
+                    {
+                        self.profile_base.insert(id, cur.clone());
+                        self.notify(format!("Saved {}", cur.name), false);
+                    }
+                    if flat(ui, RichText::new("Revert").size(12.5).color(DIM))
+                        .on_hover_text("Go back to the profile as it was last saved")
+                        .clicked()
+                    {
+                        if let Some(p) = self.st.profile_mut(id) {
+                            p.tone = base.tone;
+                            p.bands = base.bands.clone();
+                        }
+                        self.sel_band = None;
+                    }
+                });
+            }
+        }
         ui.add_space(10.0);
         if self.st.settings.advanced {
             self.bands_table(ui);

@@ -163,6 +163,10 @@ pub struct App {
     /// Graph dB range, frozen while dragging.
     pub span: f32,
     pub curve_cache: Option<Arc<graph::Curves>>,
+    /// User adjustment (px) added to the automatic graph height.
+    pub graph_adjust: f32,
+    /// Each profile as last saved (or first seen) this session, to show unsaved edits.
+    pub profile_base: HashMap<u64, equinox::model::Profile>,
     pub picker: devices_ui::Picker,
 }
 
@@ -279,6 +283,8 @@ impl App {
             procs: Vec::new(),
             span: 12.0,
             curve_cache: None,
+            graph_adjust: 0.0,
+            profile_base: HashMap::new(),
             picker: Default::default(),
             st,
         };
@@ -894,8 +900,8 @@ impl App {
                 ui.label(RichText::new("equinox").size(17.0).family(semibold()).color(WHITE));
                 ui.add_space(22.0);
                 for (p, label) in [
-                    (Page::Eq, "Equalizer"),
-                    (Page::Mic, "Microphone"),
+                    (Page::Eq, "Output EQ"),
+                    (Page::Mic, "Input EQ"),
                     (Page::Automation, "Automation"),
                     (Page::Settings, "Settings"),
                 ] {
@@ -950,8 +956,8 @@ impl App {
         let mic = self.page == Page::Mic;
         let on = !(if mic { self.st.mic_bypass } else { self.st.bypass });
         let text = match (mic, on) {
-            (false, true) => "EQ ON",
-            (true, true) => "MIC EQ ON",
+            (false, true) => "OUTPUT EQ ON",
+            (true, true) => "INPUT EQ ON",
             (_, false) => "BYPASSED",
         };
         let galley = ui
@@ -979,7 +985,7 @@ impl App {
             if on { Color32::BLACK } else { TEXT },
         );
         let resp = resp.on_hover_text(if mic {
-            "Bypass the microphone EQ (Ctrl+B). Outputs have their own switch on the Equalizer page."
+            "Bypass the input (microphone) EQ (Ctrl+B). Outputs have their own switch on the Output EQ page."
         } else {
             "Bypass the EQ (Ctrl+B). Level-matched, so the comparison is fair."
         });
@@ -1149,9 +1155,11 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, LINE)))
             .show_separator_line(false)
             .show(ui, |ui| self.status_bar(ui));
-        if self.page != Page::Mic {
+        if self.page != Page::Mic || self.target.is_mic() {
             egui::Panel::left("setups")
-                .exact_size(210.0)
+                .resizable(true)
+                .default_size(210.0)
+                .size_range(150.0..=420.0)
                 .frame(egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, LINE)))
                 .show_separator_line(false)
                 .show(ui, |ui| self.setups_panel(ui));

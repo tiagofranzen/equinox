@@ -5,31 +5,87 @@
 
 use eframe::egui::{self, RichText, Sense, Stroke, Ui, vec2};
 
+use equinox::model::Target;
+
 use super::App;
 use super::theme::*;
 
 impl App {
     pub fn setups_panel(&mut self, ui: &mut Ui) {
         let accent = self.accent;
+        // Output setups follow the global chain; microphone setups the selected mic.
+        let target = if self.target.is_mic() { self.target.clone() } else { Target::Global };
+        let mic = target.is_mic();
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             ui.add_space(14.0);
-            caption(ui, "Setups");
+            caption(ui, if mic { "Microphone setups" } else { "Output setups" });
         });
         ui.add_space(4.0);
 
-        let active = self.st.active_setup.filter(|id| self.st.setups.iter().any(|x| x.id == *id));
+        let active = self.st.active_setup_for(&target).filter(|id| self.st.setups.iter().any(|x| x.id == *id && x.mic == mic));
         let active_name = active.and_then(|id| self.st.setups.iter().find(|x| x.id == id)).map(|x| x.name.clone());
 
-        // Toolbar: + new, copy, rename, delete, then import / export.
         let mut act = None;
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            if primary(ui, accent, "+ Save current as setup")
+                .on_hover_text(if mic {
+                    "Save this microphone's current sound as a new setup"
+                } else {
+                    "Save the current output sound as a new setup"
+                })
+                .clicked()
+            {
+                act = Some("new");
+            }
+        });
+        ui.add_space(4.0);
+
+        // Unsaved-changes strip: always visible, with Update / Revert.
+        let cur_chain = self.st.chain(&target).clone();
+        let saved = active.and_then(|id| self.st.setups.iter().find(|x| x.id == id)).map(|x| (x.id, x.chain.clone()));
+        let mut revert = None;
+        let mut update = None;
+        match &saved {
+            Some((id, chain)) if *chain != cur_chain => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("\u{25CF} Unsaved changes").size(12.5).color(WARN));
+                    if flat(ui, RichText::new("Update").size(12.5).color(accent)).on_hover_text("Overwrite this setup with the current sound").clicked() {
+                        update = Some(*id);
+                    }
+                    if flat(ui, RichText::new("Revert").size(12.5).color(DIM)).on_hover_text("Discard changes and go back to the saved setup").clicked() {
+                        revert = Some(*id);
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            None => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("\u{25CF} Not saved in a setup").size(12.5).color(WARN));
+                });
+                ui.add_space(4.0);
+            }
+            _ => {}
+        }
+        if let Some(id) = update
+            && let Some(x) = self.st.setups.iter_mut().find(|x| x.id == id)
+        {
+            x.chain = cur_chain.clone();
+        }
+        if let Some(id) = revert {
+            self.st.apply_setup(&target, id);
+        }
+        // Toolbar: copy, rename, delete (with a setup selected), then import / export.
         ui.horizontal_wrapped(|ui| {
             ui.add_space(8.0);
             ui.spacing_mut().item_spacing.x = 6.0;
             let icon = |ui: &mut Ui, glyph: &str, tip: &str| flat(ui, RichText::new(glyph).size(15.0).color(DIM)).on_hover_text(tip).clicked();
             let text_btn = |ui: &mut Ui, label: &str, tip: &str| flat(ui, RichText::new(label).size(12.5).color(DIM)).on_hover_text(tip).clicked();
-            if icon(ui, "+", "Save the current sound as a new setup") {
-                act = Some("new");
+            if active.is_none() {
+                ui.label(RichText::new("Select a setup to duplicate, rename or delete it").size(11.5).color(FAINT));
             }
             if active.is_some() {
                 if icon(ui, "⧉", "Duplicate this setup") {
@@ -55,7 +111,7 @@ impl App {
         let mut remove = None;
         let mut start_rename = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 40.0).show(ui, |ui| {
-            for x in &self.st.setups {
+            for x in self.st.setups.iter().filter(|x| x.mic == mic) {
                 let selected = active == Some(x.id);
                 if self.setup_rename.as_ref().is_some_and(|(id, _)| *id == x.id) {
                     continue;
@@ -67,7 +123,7 @@ impl App {
                 } else if resp.hovered() {
                     painter.rect(rect, 8.0, RAISED, Stroke::new(1.0, FAINT), egui::StrokeKind::Inside);
                 }
-                let modified = selected && x.chain != self.st.global;
+                let modified = selected && x.chain != *self.st.chain(&target);
                 painter.text(
                     rect.left_center() + vec2(12.0, 0.0),
                     egui::Align2::LEFT_CENTER,
@@ -109,9 +165,13 @@ impl App {
                     self.setup_rename = None;
                 }
             }
-            if self.st.setups.is_empty() {
+            if !self.st.setups.iter().any(|x| x.mic == mic) {
                 ui.label(
-                    RichText::new("Save your current sound with +, for example one per pair of headphones or your speakers.")
+                    RichText::new(if mic {
+                    "Save this microphone's sound with +, for example one for calls and one for recording."
+                } else {
+                    "Save your current sound with +, for example one per pair of headphones or your speakers."
+                })
                         .size(12.0)
                         .color(DIM),
                 );
@@ -121,23 +181,24 @@ impl App {
         // "Update" shows only while the active setup has unsaved changes.
         let dirty = active
             .and_then(|id| self.st.setups.iter().find(|x| x.id == id))
-            .filter(|x| x.chain != self.st.global)
+            .filter(|x| x.chain != *self.st.chain(&target))
             .map(|x| (x.id, x.name.clone()));
         if let Some((id, name)) = dirty {
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 let r = primary(ui, accent, &format!("Update \"{name}\""))
                     .on_hover_text("Overwrite this setup with the current sound. Clicking a setup instead discards unsaved changes.");
-                if r.clicked()
-                    && let Some(x) = self.st.setups.iter_mut().find(|x| x.id == id)
-                {
-                    x.chain = self.st.global.clone();
+                if r.clicked() {
+                    let cur = self.st.chain(&target).clone();
+                    if let Some(x) = self.st.setups.iter_mut().find(|x| x.id == id) {
+                        x.chain = cur;
+                    }
                 }
             });
         }
 
         if let Some(id) = pick {
-            self.st.apply_setup(id);
+            self.st.apply_setup(&target, id);
             self.sel_band = None;
         }
         if let Some(r) = start_rename {
@@ -148,14 +209,14 @@ impl App {
         }
         match act {
             Some("new") => {
-                let n = self.st.setups.len() + 1;
-                let id = self.st.add_setup(&format!("Setup {n}"));
+                let n = self.st.setups.iter().filter(|x| x.mic == mic).count() + 1;
+                let id = self.st.add_setup(&target, &format!("Setup {n}"));
                 let name = self.st.setups.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap_or_default();
                 self.setup_rename = Some((id, name));
             }
             Some("dup") => {
                 if let Some(id) = active
-                    && let Some(nid) = self.st.duplicate_setup(id)
+                    && let Some(nid) = self.st.duplicate_setup(&target, id)
                 {
                     let name = self.st.setups.iter().find(|x| x.id == nid).map(|x| x.name.clone()).unwrap_or_default();
                     self.setup_rename = Some((nid, name));
@@ -173,18 +234,18 @@ impl App {
                     self.notify(format!("Deleted {name}"), false);
                 }
             }
-            Some("import") => self.import_setup_file(),
-            Some("export") => self.export_setup_file(),
+            Some("import") => self.import_setup_file(&target),
+            Some("export") => self.export_setup_file(&target),
             _ => {}
         }
     }
 
-    fn import_setup_file(&mut self) {
+    fn import_setup_file(&mut self, target: &Target) {
         let Some(path) = rfd::FileDialog::new().add_filter("Equinox setup", &["json"]).add_filter("All files", &["*"]).pick_file() else {
             return;
         };
         match std::fs::read_to_string(&path) {
-            Ok(text) => match self.st.import_setup(&text) {
+            Ok(text) => match self.st.import_setup(target, &text) {
                 Ok(_) => {
                     self.sel_band = None;
                     self.notify("Setup imported", false);
@@ -195,8 +256,8 @@ impl App {
         }
     }
 
-    fn export_setup_file(&mut self) {
-        let Some(id) = self.st.active_setup else { return };
+    fn export_setup_file(&mut self, target: &Target) {
+        let Some(id) = self.st.active_setup_for(target) else { return };
         let Some(name) = self.st.setups.iter().find(|x| x.id == id).map(|x| x.name.clone()) else {
             return;
         };

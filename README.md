@@ -100,7 +100,7 @@ Windows has no built-in equalizer that covers every app. The best audio engine f
 
 That's it. On first launch equinox also turns on **Start with Windows**: it copies itself to `%LOCALAPPDATA%\equinox\` and starts a small tray agent at sign-in (no admin, no scheduled task). The EQ keeps working even when equinox isn't running, because Equalizer APO applies the last config.
 
-To EQ more outputs or a microphone later, click **Choose devices…** (Equalizer page banner or Settings).
+To EQ more outputs or a microphone later, click **Choose devices…** (Output EQ page banner or Settings).
 
 ## Using equinox
 
@@ -146,7 +146,7 @@ About the library: for headphones, AutoEq publishes lab measurements; nothing li
 
 ### Automation
 
-Rules are checked every second by the tray agent (or by the window while it's open). When several match, the lowest one in the list wins. An active rule is shown as a banner on the Equalizer page and can be switched off from there.
+Rules are checked every second by the tray agent (or by the window while it's open). When several match, the lowest one in the list wins. An active rule is shown as a banner on the Output EQ page and can be switched off from there.
 
 ### Command line
 
