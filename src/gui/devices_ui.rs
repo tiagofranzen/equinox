@@ -53,6 +53,32 @@ impl App {
         self.picker.job = Some(rx);
     }
 
+    /// Put "Equinox" in Sound settings' Audio enhancements (or repair it):
+    /// installs it, restarts audio so Windows lists it, and selects it on the
+    /// microphones that have the EQ. With none, the default microphone gets it.
+    pub fn add_pack(&mut self, ctx: &egui::Context) {
+        if self.picker.job.is_some() {
+            return;
+        }
+        let mut mics: Vec<&equinox::devices::AudioDevice> = self.mics.iter().filter(|d| d.active && d.apo).collect();
+        if mics.is_empty() {
+            mics.extend(self.mics.iter().filter(|d| d.active && d.default).take(1));
+        }
+        let ids: Vec<String> = mics.iter().map(|d| d.id.clone()).collect();
+        self.picker.busy = std::iter::once("\"Equinox\" in Sound settings".to_string())
+            .chain(mics.iter().map(|d| d.label()))
+            .collect();
+        self.picker.result = None;
+        self.picker.open = true;
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(apo_setup::run_elevated_pack(&ids));
+            ctx.request_repaint();
+        });
+        self.picker.job = Some(rx);
+    }
+
     /// No Equalizer APO yet: download it, then install it and enable the
     /// default output in one elevated step.
     pub fn install_everything(&mut self, ctx: &egui::Context) {
@@ -355,6 +381,7 @@ impl App {
             }
             Ok(rep) => {
                 let all_ok = rep.error.is_none()
+                    && rep.pack_error.is_none()
                     && rep
                         .devices
                         .iter()
@@ -395,6 +422,15 @@ impl App {
                         });
                     });
                     ui.add_space(4.0);
+                }
+                if let Some(e) = &rep.pack_error {
+                    ui.label(RichText::new(format!("\"Equinox\" couldn't be added to Sound settings: {e}")).color(BAD));
+                } else if rep.pack_ready {
+                    ui.label(
+                        RichText::new("\"Equinox\" is in Sound settings: Sound > your microphone > Audio enhancements.")
+                            .size(12.0)
+                            .color(GOOD),
+                    );
                 }
                 if let Some(e) = &rep.error {
                     ui.label(RichText::new(e).color(BAD));

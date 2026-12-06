@@ -356,6 +356,9 @@ enum ApoCmd {
     Disable { devices: Vec<String> },
     /// Open Equalizer APO's own Device Selector.
     Selector,
+    /// Add (or repair) "Equinox" in Sound settings' Audio enhancements for
+    /// microphones, and select it on the ones with the EQ (one admin prompt).
+    Pack,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1566,6 +1569,14 @@ fn apo_cmd(c: &Ctx, cmd: ApoCmd) -> Result<()> {
                         s += &format!("other config lines also active (they stack with equinox): {}\n", foreign.join(" | "));
                     }
                     s += &format!(
+                        "\"Equinox\" in Sound settings: {}\n",
+                        match equinox::effectpack::status() {
+                            equinox::effectpack::Status::Installed => "installed".to_string(),
+                            equinox::effectpack::Status::Missing => "not installed (`eqx apo pack`)".to_string(),
+                            equinox::effectpack::Status::Unsupported(why) => format!("not available: {why}"),
+                        }
+                    );
+                    s += &format!(
                         "installed on: {}\n",
                         if on.is_empty() { "no current device (`eqx apo enable <device>`)".to_string() } else { on.iter().map(|d| d.label()).collect::<Vec<_>>().join(", ") }
                     );
@@ -1595,6 +1606,37 @@ fn apo_cmd(c: &Ctx, cmd: ApoCmd) -> Result<()> {
             bail!("name the device(s), e.g. `eqx apo enable default` (see `eqx devices`)");
         }
         ApoCmd::Enable { devices: names } => apo_setup_cmd(c, &names, true)?,
+        ApoCmd::Pack => {
+            let mut mics: Vec<String> = c.mics.iter().filter(|d| d.active && d.apo).map(|d| d.id.clone()).collect();
+            if mics.is_empty() {
+                mics.extend(c.mics.iter().filter(|d| d.active && d.default).map(|d| d.id.clone()).take(1));
+            }
+            eprintln!("Approve the Windows prompt; sound restarts for a moment…");
+            let rep = equinox::apo_setup::run_elevated_pack(&mics).map_err(|e| anyhow!(e))?;
+            if rep.devices.iter().any(|d| d.installed) && !a.hooked() {
+                a.take_control().context("pointing Equalizer APO at equinox")?;
+            }
+            c.commit()?;
+            if let Some(e) = &rep.pack_error {
+                bail!("\"Equinox\" couldn't be added to Sound settings: {e}");
+            }
+            c.print(
+                || {
+                    let mut s = String::from("\"Equinox\" is in Sound settings: Sound > your microphone > Audio enhancements.\n");
+                    for d in rep.devices.iter().filter(|d| !d.note.is_empty()) {
+                        let name = c
+                            .mics
+                            .iter()
+                            .find(|x| x.id == d.guid)
+                            .map(|x| x.label())
+                            .unwrap_or_else(|| d.guid.clone());
+                        s += &format!("{name}: {}\n", d.note);
+                    }
+                    s
+                },
+                || serde_json::to_value(&rep).unwrap(),
+            );
+        }
         ApoCmd::Disable { devices: names } => apo_setup_cmd(c, &names, false)?,
     }
     Ok(())

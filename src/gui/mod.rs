@@ -138,6 +138,10 @@ pub struct App {
     pub apo: Option<Apo>,
     pub hooked: bool,
     pub foreign: Vec<String>,
+    /// "Equinox" in Sound settings' Audio enhancements.
+    pub pack: equinox::effectpack::Status,
+    /// The "add Equinox to Sound settings" banner was dismissed for this run.
+    pub pack_snoozed: bool,
     pub rule_ctx: engine::Context,
     pub active_rules: Vec<u64>,
     pub target: Target,
@@ -256,6 +260,8 @@ impl App {
             apo: None,
             hooked: false,
             foreign: Vec::new(),
+            pack: equinox::effectpack::status(),
+            pack_snoozed: false,
             target,
             page: Page::Eq,
             sel_band: None,
@@ -447,6 +453,7 @@ impl App {
         self.apo = apo::detect();
         self.hooked = self.apo.as_ref().is_some_and(|a| a.hooked());
         self.foreign = self.apo.as_ref().map(|a| a.foreign_lines()).unwrap_or_default();
+        self.pack = equinox::effectpack::status();
     }
 
     /// Render and write the Equalizer APO config now.

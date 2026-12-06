@@ -27,6 +27,8 @@ enum Banner {
     UpdateProgress(String, f32),
     /// Windows Voice Clarity is running on this microphone instead of the EQ.
     Enhancement(String, String),
+    /// "Equinox" isn't in Sound settings' Audio enhancements yet.
+    Pack,
 }
 
 impl App {
@@ -317,6 +319,9 @@ impl App {
         if let Some(d) = focus_dev.as_ref().filter(|d| mic && self.enh_blocked.contains(&d.id)) {
             list.push(Banner::Enhancement(d.id.clone(), d.label()));
         }
+        if mic && self.apo.is_some() && self.pack == equinox::effectpack::Status::Missing && !self.pack_snoozed {
+            list.push(Banner::Pack);
+        }
         // Active rules that touch what's shown (rules only ever act on outputs).
         for r in self.st.rules.iter().filter(|r| !mic && self.active_rules.contains(&r.id)) {
             let touches = match &r.action {
@@ -488,6 +493,17 @@ impl App {
                     if banner(ui, WARN, &msg, &["Turn it off"]) == Some(0) {
                         let ctx = ui.ctx().clone();
                         self.run_repair(&ctx, vec![(id, name)]);
+                    }
+                }
+                Banner::Pack => {
+                    let msg = "\"Equinox\" isn't in Windows Sound settings yet (your microphone > Audio enhancements). Add it so Windows runs only the EQ on your mic, without Voice Clarity or the driver's effects.";
+                    match banner(ui, WARN, msg, &["Add it", "Not now"]) {
+                        Some(0) => {
+                            let ctx = ui.ctx().clone();
+                            self.add_pack(&ctx);
+                        }
+                        Some(_) => self.pack_snoozed = true,
+                        None => {}
                     }
                 }
                 Banner::SuggestMic(dev, m) => {
