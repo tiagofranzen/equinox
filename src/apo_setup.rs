@@ -94,6 +94,12 @@ pub struct Report {
     pub devices: Vec<DeviceResult>,
     pub error: Option<String>,
     pub reboot_suggested: bool,
+    /// "Equinox" couldn't be added to Sound settings' Audio enhancements.
+    #[serde(default)]
+    pub pack_error: Option<String>,
+    /// "Equinox" was asked for and is installed now.
+    #[serde(default)]
+    pub pack_ready: bool,
 }
 
 /// What we know about one endpoint's effect registration.
@@ -602,7 +608,9 @@ fn test(devs: &[&Dev], modes: &HashMap<String, Mode>) -> HashMap<String, Probe> 
 }
 
 /// The whole job: uninstall, install, restart audio, verify, auto-adjust modes.
-pub fn setup(install_guids: &[String], uninstall_guids: &[String]) -> Report {
+/// `pack`: install "Equinox" for Sound settings even if no microphone is
+/// being set up (the "add it" / "repair" button).
+pub fn setup(install_guids: &[String], uninstall_guids: &[String], pack: bool) -> Report {
     let mut rep = Report::default();
     let Some(apo) = crate::apo::detect() else {
         rep.error = Some("Equalizer APO is not installed".into());
@@ -626,12 +634,12 @@ pub fn setup(install_guids: &[String], uninstall_guids: &[String]) -> Report {
     // "Equinox" in the microphone's Audio enhancements box (Windows 11 24H2+).
     // The audio service restart below makes Windows offer it.
     let mut pack_error = None;
-    if crate::effectpack::supported()
-        && install_guids.iter().any(|g| load(g).is_ok_and(|d| d.input))
-        && let Err(e) = crate::effectpack::install()
-    {
-        pack_error = Some(e);
+    let wants_pack = pack || install_guids.iter().any(|g| load(g).is_ok_and(|d| d.input));
+    if wants_pack && (pack || crate::effectpack::supported()) {
+        pack_error = crate::effectpack::install().err();
     }
+    rep.pack_error = pack.then(|| pack_error.clone()).flatten();
+    rep.pack_ready = pack && crate::effectpack::installed();
 
     let mut modes: HashMap<String, Mode> = HashMap::new();
     let mut remaining: HashMap<String, Vec<Mode>> = HashMap::new();
@@ -679,7 +687,7 @@ pub fn setup(install_guids: &[String], uninstall_guids: &[String]) -> Report {
         rep.devices.push(r);
     }
 
-    if install_guids.is_empty() && uninstall_guids.is_empty() {
+    if install_guids.is_empty() && uninstall_guids.is_empty() && !(pack && rep.pack_ready) {
         return rep;
     }
     if let Err(e) = restart_audio_service() {
@@ -879,12 +887,25 @@ pub fn elevated_main(args: &[String]) {
         .filter_map(|a| a.strip_prefix('-'))
         .map(str::to_ascii_lowercase)
         .collect();
-    let rep = setup(&install, &remove);
+    let rep = setup(&install, &remove, args[1..].iter().any(|a| a == PACK_ARG));
     let _ = std::fs::write(out, serde_json::to_string(&rep).unwrap_or_default());
 }
 
+/// Asks the elevated setup to install "Equinox" for Sound settings.
+const PACK_ARG: &str = "!pack";
+
 /// Run [`setup`] in an elevated copy of the app (one UAC prompt) and wait for it.
 pub fn run_elevated(install: &[String], uninstall: &[String], installer: Option<&Path>) -> Result<Report, String> {
+    run_elevated_with(install, uninstall, installer, false)
+}
+
+/// Add (or repair) "Equinox" in Sound settings' Audio enhancements, setting
+/// up these microphones on the way and selecting it on them.
+pub fn run_elevated_pack(mics: &[String]) -> Result<Report, String> {
+    run_elevated_with(mics, &[], None, true)
+}
+
+fn run_elevated_with(install: &[String], uninstall: &[String], installer: Option<&Path>, pack: bool) -> Result<Report, String> {
     use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::WaitForSingleObject;
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -906,6 +927,9 @@ pub fn run_elevated(install: &[String], uninstall: &[String], installer: Option<
     }
     for g in uninstall {
         params += &format!(" -{g}");
+    }
+    if pack {
+        params += &format!(" {PACK_ARG}");
     }
     let exe = HSTRING::from(crate::paths::app_exe().as_os_str());
     let params = HSTRING::from(params);

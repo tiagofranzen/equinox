@@ -103,6 +103,13 @@ impl App {
                     if !self.foreign.is_empty() {
                         kv(ui, "Also active", &self.foreign.join(", "));
                     }
+                    use equinox::effectpack::Status;
+                    let pack = match &self.pack {
+                        Status::Installed => "Installed (microphones only, like Voice Clarity)".to_string(),
+                        Status::Missing => "Not installed".to_string(),
+                        Status::Unsupported(why) => format!("Not available: {why}"),
+                    };
+                    kv(ui, "\"Equinox\" in Sound settings", &pack);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if !self.hooked {
@@ -120,6 +127,25 @@ impl App {
                         }
                         if ghost(ui, "Choose devices…").on_hover_text("Pick which outputs and microphones get the EQ").clicked() {
                             self.open_picker(None);
+                        }
+                        match self.pack {
+                            equinox::effectpack::Status::Missing => {
+                                if primary(ui, self.accent, "Add \"Equinox\" to Sound settings")
+                                    .on_hover_text("Adds it to your microphone's Audio enhancements box and selects it (one admin prompt)")
+                                    .clicked()
+                                {
+                                    self.add_pack(&ctx);
+                                }
+                            }
+                            equinox::effectpack::Status::Installed => {
+                                if ghost(ui, "Repair Sound settings entry")
+                                    .on_hover_text("Missing from Audio enhancements? Restarts Windows audio so it's listed, and selects it on your EQ'd microphones (one admin prompt)")
+                                    .clicked()
+                                {
+                                    self.add_pack(&ctx);
+                                }
+                            }
+                            equinox::effectpack::Status::Unsupported(_) => {}
                         }
                         if ghost(ui, "Open folder").clicked() {
                             sys::open_path(&a.config);
