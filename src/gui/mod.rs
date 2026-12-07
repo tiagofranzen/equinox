@@ -64,15 +64,12 @@ pub enum UpdateState {
     Checking,
     UpToDate,
     Available(Release),
-    Downloading(Release, f32),
     Failed(String),
 }
 
 enum UpdateMsg {
     /// The answer, and whether the user asked (so failures are worth showing).
     Checked(Result<Option<Release>, String>, bool),
-    Progress(f32),
-    Installed(Result<std::path::PathBuf, String>),
 }
 
 /// Result of "check it works" for one microphone.
@@ -336,7 +333,7 @@ impl App {
 
     /// Ask GitHub whether there is a newer release.
     pub fn check_update(&mut self, ctx: &egui::Context, manual: bool) {
-        if matches!(self.update, UpdateState::Checking | UpdateState::Downloading(..)) {
+        if matches!(self.update, UpdateState::Checking) {
             return;
         }
         self.update = UpdateState::Checking;
@@ -349,26 +346,7 @@ impl App {
         self.update_rx = Some(rx);
     }
 
-    /// Download the release that was found, swap it in and restart.
-    pub fn install_update(&mut self, ctx: &egui::Context) {
-        let UpdateState::Available(r) = self.update.clone() else { return };
-        self.update = UpdateState::Downloading(r.clone(), 0.0);
-        let (tx, rx) = channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let progress = tx.clone();
-            let ui = ctx.clone();
-            let result = update::install(&r, move |p| {
-                let _ = progress.send(UpdateMsg::Progress(p));
-                ui.request_repaint();
-            });
-            let _ = tx.send(UpdateMsg::Installed(result));
-            ctx.request_repaint();
-        });
-        self.update_rx = Some(rx);
-    }
-
-    fn poll_update(&mut self, ctx: &egui::Context) {
+    fn poll_update(&mut self) {
         while let Some(rx) = &self.update_rx {
             let Ok(msg) = rx.try_recv() else { break };
             match msg {
@@ -384,25 +362,6 @@ impl App {
                         // A failed check at startup (offline) isn't worth a message.
                         Err(_) => UpdateState::Idle,
                     };
-                }
-                UpdateMsg::Progress(p) => {
-                    if let UpdateState::Downloading(_, progress) = &mut self.update {
-                        *progress = p;
-                    }
-                }
-                UpdateMsg::Installed(r) => {
-                    self.update_rx = None;
-                    match r.and_then(|exe| update::relaunch(&exe)) {
-                        Ok(()) => {
-                            // Save now; the new copy takes over as this window closes.
-                            let _ = self.st.save();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        Err(e) => {
-                            self.notify(format!("Update failed: {e}"), true);
-                            self.update = UpdateState::Failed(e);
-                        }
-                    }
                 }
             }
         }
@@ -1146,7 +1105,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_jobs();
-        self.poll_update(&ctx);
+        self.poll_update();
         self.poll_picker();
         self.sync_target();
         self.tick(&ctx);

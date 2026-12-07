@@ -24,7 +24,6 @@ enum Banner {
     SuggestMic(String, equinox::miclib::Mic),
     /// A newer release is out.
     Update(equinox::update::Release),
-    UpdateProgress(String, f32),
     /// Windows Voice Clarity is running on this microphone instead of the EQ.
     Enhancement(String, String),
     /// "Equinox" isn't in Sound settings' Audio enhancements yet.
@@ -320,7 +319,6 @@ impl App {
         let mic = self.target.is_mic();
         match &self.update {
             super::UpdateState::Available(r) if !self.update_snoozed => list.push(Banner::Update(r.clone())),
-            super::UpdateState::Downloading(r, p) => list.push(Banner::UpdateProgress(r.version.clone(), *p)),
             _ => {}
         }
         let focus_dev = match &self.target {
@@ -484,25 +482,15 @@ impl App {
                 }
                 Banner::Update(r) => {
                     let msg = format!(
-                        "equinox {} is available (you have {}). Updating takes a few seconds and keeps your settings.",
+                        "equinox {} is available upstream (you have {}). This fork doesn't self-update; merge the upstream changes and rebuild.",
                         r.version,
                         equinox::update::current_version()
                     );
-                    match banner(ui, self.accent, &msg, &["Update now", "Later"]) {
-                        Some(0) => {
-                            let ctx = ui.ctx().clone();
-                            self.install_update(&ctx);
-                        }
+                    match banner(ui, self.accent, &msg, &["View release", "Later"]) {
+                        Some(0) => ui.ctx().open_url(egui::OpenUrl::new_tab(equinox::update::RELEASES_PAGE)),
                         Some(_) => self.update_snoozed = true,
                         None => {}
                     }
-                }
-                Banner::UpdateProgress(version, p) => {
-                    let msg = format!(
-                        "Downloading equinox {version}… {:.0}%  ·  it restarts by itself when done.",
-                        p * 100.0
-                    );
-                    banner(ui, self.accent, &msg, &[]);
                 }
                 Banner::Enhancement(id, name) => {
                     let pack = equinox::enhance::pack_name(&id, true);
@@ -569,35 +557,6 @@ impl App {
                 }
             });
         });
-        // Unsaved-edit strip for the profile being edited.
-        if let Some(id) = pid
-            && let Some(cur) = self.st.profile(id).cloned()
-        {
-            let base = self.profile_base.entry(id).or_insert_with(|| cur.clone()).clone();
-            if base.tone != cur.tone || base.bands != cur.bands {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("\u{25CF} \"{}\" has unsaved changes", cur.name)).size(12.5).color(WARN));
-                    if flat(ui, RichText::new("Save").size(12.5).color(self.accent))
-                        .on_hover_text("Keep these changes in the profile")
-                        .clicked()
-                    {
-                        self.profile_base.insert(id, cur.clone());
-                        self.notify(format!("Saved {}", cur.name), false);
-                    }
-                    if flat(ui, RichText::new("Revert").size(12.5).color(DIM))
-                        .on_hover_text("Go back to the profile as it was last saved")
-                        .clicked()
-                    {
-                        if let Some(p) = self.st.profile_mut(id) {
-                            p.tone = base.tone;
-                            p.bands = base.bands.clone();
-                        }
-                        self.sel_band = None;
-                    }
-                });
-            }
-        }
         ui.add_space(10.0);
         if self.st.settings.advanced {
             self.bands_table(ui);
@@ -692,6 +651,33 @@ impl App {
         }
         if text_btn(ui, "Export", "Export the full chain as ParametricEQ.txt for other apps") {
             self.export();
+        }
+        // Unsaved edits: shown in this row so nothing above the EQ moves.
+        if let Some(id) = pid
+            && let Some(cur) = self.st.profile(id).cloned()
+        {
+            let base = self.profile_base.entry(id).or_insert_with(|| cur.clone()).clone();
+            if base.tone != cur.tone || base.bands != cur.bands {
+                ui.label(RichText::new("\u{25CF} unsaved").size(12.5).color(WARN))
+                    .on_hover_text(format!("\"{}\" has changes that aren't saved yet", cur.name));
+                if flat(ui, RichText::new("Save").size(12.5).color(self.accent))
+                    .on_hover_text("Keep these changes in the profile")
+                    .clicked()
+                {
+                    self.profile_base.insert(id, cur.clone());
+                    self.notify(format!("Saved {}", cur.name), false);
+                }
+                if flat(ui, RichText::new("Revert").size(12.5).color(DIM))
+                    .on_hover_text("Go back to the profile as it was last saved")
+                    .clicked()
+                {
+                    if let Some(p) = self.st.profile_mut(id) {
+                        p.tone = base.tone;
+                        p.bands = base.bands.clone();
+                    }
+                    self.sel_band = None;
+                }
+            }
         }
     }
 

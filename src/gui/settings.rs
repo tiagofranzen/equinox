@@ -156,7 +156,7 @@ impl App {
 
             section(ui, "Updates", |ui| {
                 let mut au = self.st.settings.auto_update;
-                if switch_row(ui, &mut au, self.accent, "Check for updates when equinox starts", "Asks GitHub for the latest release. Nothing is installed until you click Update.") {
+                if switch_row(ui, &mut au, self.accent, "Check for updates when equinox starts", "Asks GitHub for the latest release. This fork only warns; it never installs updates.") {
                     self.st.settings.auto_update = au;
                 }
                 let version = equinox::update::current_version();
@@ -164,8 +164,7 @@ impl App {
                     super::UpdateState::Idle => (format!("You have equinox {version}."), Some("Check now")),
                     super::UpdateState::Checking => ("Asking GitHub for the latest release…".to_string(), None),
                     super::UpdateState::UpToDate => (format!("equinox {version} is the latest release."), Some("Check again")),
-                    super::UpdateState::Available(r) => (format!("equinox {} is available (you have {version}).", r.version), Some("Update now")),
-                    super::UpdateState::Downloading(r, p) => (format!("Downloading equinox {}… {:.0}%", r.version, p * 100.0), None),
+                    super::UpdateState::Available(r) => (format!("equinox {} is available upstream (you have {version}). This fork doesn't self-update.", r.version), Some("View release")),
                     super::UpdateState::Failed(e) => (format!("Update failed: {e}"), Some("Try again")),
                 };
                 ui.horizontal(|ui| {
@@ -176,7 +175,7 @@ impl App {
                             let clicked = if available { primary(ui, self.accent, b).clicked() } else { ghost(ui, b).clicked() };
                             if clicked {
                                 if available {
-                                    self.install_update(&ctx);
+                                    ctx.open_url(egui::OpenUrl::new_tab(equinox::update::RELEASES_PAGE));
                                 } else {
                                     self.check_update(&ctx, true);
                                 }
