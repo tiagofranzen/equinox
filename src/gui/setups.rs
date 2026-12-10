@@ -1,7 +1,7 @@
 //! Side bar of saved setups: each one is a whole output sound (profile,
-//! headphone correction, strength, preamp, balance). Pick one to switch to it;
-//! a dot marks unsaved changes, saved with "Update". The toolbar uses the same
-//! icons as the profile bar on the Equalizer page.
+//! headphone correction, strength, preamp, balance, and its own EQ curve).
+//! Pick one to switch to it. Edits save into the active setup automatically
+//! (Ctrl+Z undoes); presets are only starting points copied into a setup.
 
 use eframe::egui::{self, RichText, Sense, Stroke, Ui, vec2};
 
@@ -26,14 +26,15 @@ impl App {
         let active = self.st.active_setup_for(&target).filter(|id| self.st.setups.iter().any(|x| x.id == *id && x.mic == mic));
         let active_name = active.and_then(|id| self.st.setups.iter().find(|x| x.id == id)).map(|x| x.name.clone());
 
+        let count = self.st.setups.iter().filter(|x| x.mic == mic).count();
         let mut act = None;
         ui.horizontal(|ui| {
             ui.add_space(14.0);
-            if primary(ui, accent, "+ Save current as setup")
+            if primary(ui, accent, "+ New setup")
                 .on_hover_text(if mic {
-                    "Save this microphone's current sound as a new setup"
+                    "A new setup, starting as a copy of this microphone's current sound"
                 } else {
-                    "Save the current output sound as a new setup"
+                    "A new setup, starting as a copy of the current output sound"
                 })
                 .clicked()
             {
@@ -42,42 +43,11 @@ impl App {
         });
         ui.add_space(4.0);
 
-        // Unsaved-changes strip: always visible, with Update / Revert.
-        let cur_chain = self.st.chain(&target).clone();
-        let saved = active.and_then(|id| self.st.setups.iter().find(|x| x.id == id)).map(|x| (x.id, x.chain.clone()));
-        let mut revert = None;
-        let mut update = None;
-        match &saved {
-            Some((id, chain)) if *chain != cur_chain => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(14.0);
-                    ui.label(RichText::new("\u{25CF} Unsaved changes").size(12.5).color(WARN));
-                    if flat(ui, RichText::new("Update").size(12.5).color(accent)).on_hover_text("Overwrite this setup with the current sound").clicked() {
-                        update = Some(*id);
-                    }
-                    if flat(ui, RichText::new("Revert").size(12.5).color(DIM)).on_hover_text("Discard changes and go back to the saved setup").clicked() {
-                        revert = Some(*id);
-                    }
-                });
-                ui.add_space(4.0);
-            }
-            None => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(14.0);
-                    ui.label(RichText::new("\u{25CF} Not saved in a setup").size(12.5).color(WARN));
-                });
-                ui.add_space(4.0);
-            }
-            _ => {}
-        }
-        if let Some(id) = update
-            && let Some(x) = self.st.setups.iter_mut().find(|x| x.id == id)
-        {
-            x.chain = cur_chain.clone();
-        }
-        if let Some(id) = revert {
-            self.st.apply_setup(&target, id);
-        }
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(14.0);
+            ui.label(RichText::new("Changes save automatically").size(11.5).color(FAINT));
+        });
+        ui.add_space(4.0);
         // Toolbar: copy, rename, delete (with a setup selected), then import / export.
         ui.horizontal_wrapped(|ui| {
             ui.add_space(8.0);
@@ -88,13 +58,10 @@ impl App {
                 ui.label(RichText::new("Select a setup to duplicate, rename or delete it").size(11.5).color(FAINT));
             }
             if active.is_some() {
-                if icon(ui, "⧉", "Duplicate this setup") {
-                    act = Some("dup");
-                }
                 if icon(ui, "✎", "Rename") {
                     act = Some("rename");
                 }
-                if icon(ui, "🗑", "Delete setup (Ctrl+Z brings it back)") {
+                if count > 1 && icon(ui, "🗑", "Delete setup (Ctrl+Z brings it back)") {
                     act = Some("delete");
                 }
             }
@@ -123,11 +90,10 @@ impl App {
                 } else if resp.hovered() {
                     painter.rect(rect, 8.0, RAISED, Stroke::new(1.0, FAINT), egui::StrokeKind::Inside);
                 }
-                let modified = selected && x.chain != *self.st.chain(&target);
                 painter.text(
                     rect.left_center() + vec2(12.0, 0.0),
                     egui::Align2::LEFT_CENTER,
-                    if modified { format!("{} \u{25CF}", x.name) } else { x.name.clone() },
+                    x.name.clone(),
                     egui::FontId::proportional(13.5),
                     if selected { WHITE } else { TEXT },
                 );
@@ -139,7 +105,7 @@ impl App {
                         start_rename = Some((x.id, x.name.clone()));
                         ui.close();
                     }
-                    if ui.button("Remove").clicked() {
+                    if count > 1 && ui.button("Remove").clicked() {
                         remove = Some(x.id);
                         ui.close();
                     }
@@ -178,25 +144,6 @@ impl App {
             }
         });
 
-        // "Update" shows only while the active setup has unsaved changes.
-        let dirty = active
-            .and_then(|id| self.st.setups.iter().find(|x| x.id == id))
-            .filter(|x| x.chain != *self.st.chain(&target))
-            .map(|x| (x.id, x.name.clone()));
-        if let Some((id, name)) = dirty {
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                let r = primary(ui, accent, &format!("Update \"{name}\""))
-                    .on_hover_text("Overwrite this setup with the current sound. Clicking a setup instead discards unsaved changes.");
-                if r.clicked() {
-                    let cur = self.st.chain(&target).clone();
-                    if let Some(x) = self.st.setups.iter_mut().find(|x| x.id == id) {
-                        x.chain = cur;
-                    }
-                }
-            });
-        }
-
         if let Some(id) = pick {
             self.st.apply_setup(&target, id);
             self.sel_band = None;
@@ -205,7 +152,7 @@ impl App {
             self.setup_rename = Some(r);
         }
         if let Some(id) = remove {
-            self.st.delete_setup(id);
+            self.remove_setup(&target, id);
         }
         match act {
             Some("new") => {
@@ -214,15 +161,6 @@ impl App {
                 let name = self.st.setups.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap_or_default();
                 self.setup_rename = Some((id, name));
             }
-            Some("dup") => {
-                if let Some(id) = active
-                    && let Some(nid) = self.st.duplicate_setup(&target, id)
-                {
-                    let name = self.st.setups.iter().find(|x| x.id == nid).map(|x| x.name.clone()).unwrap_or_default();
-                    self.setup_rename = Some((nid, name));
-                    self.sel_band = None;
-                }
-            }
             Some("rename") => {
                 if let (Some(id), Some(name)) = (active, active_name) {
                     self.setup_rename = Some((id, name));
@@ -230,7 +168,7 @@ impl App {
             }
             Some("delete") => {
                 if let (Some(id), Some(name)) = (active, active_name) {
-                    self.st.delete_setup(id);
+                    self.remove_setup(&target, id);
                     self.notify(format!("Deleted {name}"), false);
                 }
             }
@@ -238,6 +176,18 @@ impl App {
             Some("export") => self.export_setup_file(&target),
             _ => {}
         }
+    }
+
+    /// Delete a setup; if it was the active one, switch to another first.
+    fn remove_setup(&mut self, target: &Target, id: u64) {
+        let mic = target.is_mic();
+        if self.st.active_setup_for(target) == Some(id)
+            && let Some(next) = self.st.setups.iter().find(|x| x.mic == mic && x.id != id).map(|x| x.id)
+        {
+            self.st.apply_setup(target, next);
+            self.sel_band = None;
+        }
+        self.st.delete_setup(id);
     }
 
     fn import_setup_file(&mut self, target: &Target) {

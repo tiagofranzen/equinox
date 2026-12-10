@@ -473,7 +473,7 @@ impl Ctx {
             Some(p) => self.find_profile(p),
             None => {
                 let t = self.target(device, true)?;
-                Ok(self.state.ensure_profile(&t))
+                Ok(self.state.editable_profile(&t))
             }
         }
     }
@@ -717,6 +717,7 @@ fn run(cli: Cli) -> Result<()> {
                     tone: Tone::default(),
                     bands: parsed.bands,
                     mic: t.is_mic(),
+                    private: false,
                 });
                 c.state.chain_mut(&t).profile = Some(id);
                 c.commit()?;
@@ -1108,6 +1109,7 @@ fn profile_cmd(c: &mut Ctx, cmd: ProfileCmd) -> Result<()> {
                 tone: Tone::default(),
                 bands: vec![],
                 mic: c.mic.is_some(),
+                private: false,
             });
             format!("created '{name}'")
         }
@@ -1118,6 +1120,7 @@ fn profile_cmd(c: &mut Ctx, cmd: ProfileCmd) -> Result<()> {
             c.state.profiles.push(Profile {
                 id,
                 name: name.clone(),
+                private: false,
                 ..src
             });
             format!("copied to '{name}'")

@@ -166,6 +166,11 @@ pub struct Profile {
     /// A microphone profile: listed for inputs instead of outputs.
     #[serde(default)]
     pub mic: bool,
+    /// Belongs to one setup (or device) and is edited in place. Presets are
+    /// the profiles that are not private: they are never edited, only copied
+    /// from, so loading one into a setup can't change anything else.
+    #[serde(default)]
+    pub private: bool,
 }
 
 impl Profile {
@@ -418,6 +423,9 @@ pub struct State {
     /// Saved whole sounds (one per headphone / speaker set).
     #[serde(default)]
     pub setups: Vec<Setup>,
+    /// Every setup has been given its own private copy of its EQ.
+    #[serde(default)]
+    pub setups_owned: bool,
     /// The setup the global chain currently follows.
     #[serde(default)]
     pub active_setup: Option<u64>,
@@ -441,6 +449,7 @@ impl Default for State {
             mic_presets: false,
             profiles: Vec::new(),
             setups: Vec::new(),
+            setups_owned: true,
             active_setup: None,
             rules: Vec::new(),
             settings: Settings::default(),
@@ -454,6 +463,7 @@ impl Default for State {
                 tone,
                 bands,
                 mic: false,
+                private: false,
             });
         }
         s.global.profile = s.profiles.first().map(|p| p.id);
@@ -510,8 +520,9 @@ impl State {
         let mic = target.is_mic();
         let name = self.unique_setup_name(name, mic);
         let chain = self.chain(target).clone();
+        let chain = self.own_chain(chain);
         self.setups.push(Setup { id, name, chain, mic });
-        self.set_active_setup(target, Some(id));
+        self.apply_setup(target, id);
         id
     }
 
@@ -523,7 +534,7 @@ impl State {
         if let Some(p) = chain.profile.and_then(|p| self.profile(p)).cloned() {
             let pid = self.new_id();
             let name = self.unique_name(&format!("{} copy", p.name));
-            self.profiles.push(Profile { id: pid, name, ..p });
+            self.profiles.push(Profile { id: pid, name, private: true, ..p });
             chain.profile = Some(pid);
         }
         let nid = self.new_id();
@@ -565,7 +576,7 @@ impl State {
         if let Some(p) = f.profile {
             let pid = self.new_id();
             let name = self.unique_name(&p.name);
-            self.profiles.push(Profile { id: pid, name, mic, ..p });
+            self.profiles.push(Profile { id: pid, name, mic, private: true, ..p });
             chain.profile = Some(pid);
         }
         let id = self.new_id();
@@ -596,6 +607,133 @@ impl State {
         }
     }
 
+    /// A copy of a profile that belongs to whoever holds the copy.
+    pub fn fork_profile(&mut self, id: u64) -> Option<u64> {
+        let p = self.profile(id)?.clone();
+        let nid = self.new_id();
+        self.profiles.push(Profile { id: nid, private: true, ..p });
+        Some(nid)
+    }
+
+    /// The chain with its own private copy of any private profile, so the
+    /// copy can be edited without touching the original.
+    pub fn own_chain(&mut self, mut chain: Chain) -> Chain {
+        if let Some(id) = chain.profile
+            && self.profile(id).is_some_and(|p| p.private)
+        {
+            chain.profile = self.fork_profile(id);
+        }
+        chain
+    }
+
+    /// The profile `target` can edit: a preset is first copied into a private
+    /// profile (named after it), so presets themselves never change.
+    pub fn editable_profile(&mut self, target: &Target) -> u64 {
+        let id = self.ensure_profile(target);
+        if self.profile(id).is_some_and(|p| p.private) {
+            return id;
+        }
+        let Some(new) = self.fork_profile(id) else { return id };
+        if let Some(p) = self.profile_mut(new) {
+            p.name = format!("{} (edited)", p.name);
+        }
+        self.chain_mut(target).profile = Some(new);
+        new
+    }
+
+    /// GUI edits write straight to `profile_mut`. If that hit a preset on
+    /// `target`, move the edit onto a private copy and restore the preset from
+    /// `base` (the state before the edit).
+    pub fn fork_edited_preset(&mut self, target: &Target, base: &State) {
+        let Some(id) = self.chain(target).profile else { return };
+        let (Some(cur), Some(old)) = (self.profile(id), base.profile(id)) else { return };
+        if cur.private || (cur.tone == old.tone && cur.bands == old.bands) {
+            return;
+        }
+        let Some(new) = self.fork_profile(id) else { return };
+        if let Some(p) = self.profile_mut(new) {
+            p.name = format!("{} (edited)", old.name);
+        }
+        if let Some(p) = self.profile_mut(id) {
+            p.tone = old.tone;
+            p.bands = old.bands.clone();
+        }
+        self.chain_mut(target).profile = Some(new);
+    }
+
+    /// Keep every active setup equal to the sound it is applied to (edits save
+    /// themselves), make sure each output / microphone has a setup, and drop
+    /// private profiles nothing uses any more.
+    pub fn sync_setups(&mut self) {
+        self.adopt_owned_setups();
+        let mut targets = vec![Target::Global];
+        targets.extend(self.mics.iter().map(|m| Target::Mic(m.id.clone())));
+        for t in &targets {
+            self.sync_target(t, true);
+        }
+        self.gc_private();
+    }
+
+    fn sync_target(&mut self, t: &Target, create: bool) {
+        let mic = t.is_mic();
+        let chain = self.chain(t).clone();
+        let active = self.active_setup_for(t).filter(|id| self.setups.iter().any(|x| x.id == *id && x.mic == mic));
+        match active {
+            Some(id) => {
+                if let Some(x) = self.setups.iter_mut().find(|x| x.id == id)
+                    && x.chain != chain
+                {
+                    x.chain = chain;
+                }
+            }
+            None if create => {
+                let id = self.new_id();
+                let name = self.unique_setup_name(if mic { "My mic" } else { "My sound" }, mic);
+                self.setups.push(Setup { id, name, chain, mic });
+                self.set_active_setup(t, Some(id));
+            }
+            None => {}
+        }
+    }
+
+    /// One-time upgrade: setups used to share profiles from a common library.
+    /// Give each its own private copy (the live sound wins over the saved one).
+    fn adopt_owned_setups(&mut self) {
+        if self.setups_owned {
+            return;
+        }
+        self.setups_owned = true;
+        let mut targets = vec![Target::Global];
+        targets.extend(self.mics.iter().map(|m| Target::Mic(m.id.clone())));
+        for t in &targets {
+            self.sync_target(t, false);
+        }
+        for i in 0..self.setups.len() {
+            let sid = self.setups[i].id;
+            let Some(pid) = self.setups[i].chain.profile else { continue };
+            if self.profile(pid).is_none_or(|p| p.private) {
+                continue;
+            }
+            let Some(new) = self.fork_profile(pid) else { continue };
+            self.setups[i].chain.profile = Some(new);
+            for t in &targets {
+                if self.active_setup_for(t) == Some(sid) {
+                    self.chain_mut(t).profile = Some(new);
+                }
+            }
+        }
+    }
+
+    fn gc_private(&mut self) {
+        let mut used: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let chains = std::iter::once(&self.global)
+            .chain(self.setups.iter().map(|x| &x.chain))
+            .chain(self.devices.iter().map(|d| &d.chain))
+            .chain(self.mics.iter().map(|d| &d.chain));
+        used.extend(chains.filter_map(|c| c.profile));
+        self.profiles.retain(|p| !p.private || used.contains(&p.id));
+    }
+
     pub fn profile(&self, id: u64) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.id == id)
     }
@@ -619,13 +757,14 @@ impl State {
                 tone,
                 bands,
                 mic: true,
+                private: false,
             });
         }
     }
 
     /// Profiles for outputs (`mic == false`) or for microphones.
     pub fn profiles_for(&self, mic: bool) -> impl Iterator<Item = &Profile> {
-        self.profiles.iter().filter(move |p| p.mic == mic)
+        self.profiles.iter().filter(move |p| p.mic == mic && !p.private)
     }
 
     pub fn mic(&self, id: &str) -> Option<&DeviceEntry> {
@@ -668,11 +807,13 @@ impl State {
             }
             return &mut self.devices[i];
         }
+        let chain = self.global.clone();
+        let chain = self.own_chain(chain);
         self.devices.push(DeviceEntry {
             id: id.to_ascii_lowercase(),
             name: name.to_string(),
             follow_global: true,
-            chain: self.global.clone(),
+            chain,
             dismissed_suggestion: None,
             active_setup: None,
         });
@@ -717,6 +858,7 @@ impl State {
     pub fn detach_device(&mut self, id: &str, name: &str) {
         self.mode = Mode::PerDevice;
         let global = self.global.clone();
+        let global = self.own_chain(global);
         let d = self.device_mut(id, name);
         if d.follow_global {
             d.follow_global = false;
@@ -739,6 +881,7 @@ impl State {
             tone: Tone::default(),
             bands: Vec::new(),
             mic: target.is_mic(),
+            private: true,
         });
         self.chain_mut(target).profile = Some(id);
         id
@@ -788,7 +931,7 @@ impl State {
         }
         let kinds: &[Option<bool>] = if mic.is_some() { &[mic, None] } else { &[None] };
         for kind in kinds {
-            let pool: Vec<&Profile> = self.profiles.iter().filter(|p| kind.is_none_or(|m| p.mic == m)).collect();
+            let pool: Vec<&Profile> = self.profiles.iter().filter(|p| !p.private && kind.is_none_or(|m| p.mic == m)).collect();
             if let Some(p) = pool.iter().find(|p| p.name.to_lowercase() == q) {
                 return Some(p.id);
             }
@@ -811,6 +954,7 @@ impl State {
             Ok(text) => match serde_json::from_str::<State>(&text) {
                 Ok(mut s) => {
                     s.seed_mic_presets();
+                    s.sync_setups();
                     s
                 }
                 Err(_) => {

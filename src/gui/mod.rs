@@ -153,7 +153,6 @@ pub struct App {
     pub spectrum: Vec<f32>,
     spec_time: Instant,
     pub freqs: Vec<f32>,
-    pub rename: Option<String>,
     /// Setup being renamed in the side bar: (id, text).
     pub setup_rename: Option<(u64, String)>,
     pub autostart: bool,
@@ -166,8 +165,6 @@ pub struct App {
     pub curve_cache: Option<Arc<graph::Curves>>,
     /// User adjustment (px) added to the automatic graph height.
     pub graph_adjust: f32,
-    /// Each profile as last saved (or first seen) this session, to show unsaved edits.
-    pub profile_base: HashMap<u64, equinox::model::Profile>,
     pub picker: devices_ui::Picker,
 }
 
@@ -277,7 +274,6 @@ impl App {
             spectrum: Vec::new(),
             spec_time: Instant::now(),
             freqs: equinox::dsp::log_freqs(360, equinox::dsp::F_MIN, equinox::dsp::F_MAX),
-            rename: None,
             setup_rename: None,
             autostart: sys::autostart_enabled(),
             agent: sys::agent_running(),
@@ -287,7 +283,6 @@ impl App {
             span: 12.0,
             curve_cache: None,
             graph_adjust: 0.0,
-            profile_base: HashMap::new(),
             picker: Default::default(),
             st,
         };
@@ -597,6 +592,10 @@ impl App {
     fn tick(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let pointer_down = ctx.input(|i| i.pointer.any_down());
+
+        // Presets are never edited in place; setups save themselves.
+        self.st.fork_edited_preset(&self.target, &self.applied);
+        self.st.sync_setups();
 
         if self.st != self.applied {
             self.last_change = now;

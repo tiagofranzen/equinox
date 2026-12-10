@@ -565,36 +565,24 @@ impl App {
         }
     }
 
+    /// Header row: which setup this is, and which preset its EQ curve started
+    /// from. Edits save into the setup by themselves.
     fn profile_bar(&mut self, ui: &mut Ui, pid: Option<u64>) {
         let mic = self.target.is_mic();
-        let name = pid
-            .and_then(|id| self.st.profile(id))
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Flat".into());
-        if let Some(buf) = &mut self.rename {
-            let r = ui.add(
-                egui::TextEdit::singleline(buf)
-                    .desired_width(190.0)
-                    .font(egui::FontId::new(14.0, semibold())),
-            );
-            r.request_focus();
-            let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-            if enter || r.lost_focus() {
-                let new = buf.trim().to_string();
-                if !new.is_empty()
-                    && let Some(p) = pid.and_then(|id| self.st.profile_mut(id))
-                {
-                    p.name = new;
-                }
-                self.rename = None;
-            } else if esc {
-                self.rename = None;
-            }
-            return;
+        let setup = self
+            .st
+            .active_setup_for(&self.target)
+            .and_then(|id| self.st.setups.iter().find(|x| x.id == id))
+            .map(|x| x.name.clone());
+        let preset = pid.and_then(|id| self.st.profile(id)).filter(|p| !p.private).map(|p| p.name.clone());
+        if let Some(name) = setup {
+            ui.label(RichText::new(name).size(14.0).family(semibold()).color(WHITE));
+            ui.label(RichText::new("·").color(FAINT));
         }
-        egui::ComboBox::from_id_salt("profile")
-            .selected_text(RichText::new(&name).size(14.0).family(semibold()).color(WHITE))
-            .width(190.0)
+        ui.label(RichText::new("EQ").size(12.5).color(DIM));
+        egui::ComboBox::from_id_salt("preset")
+            .selected_text(RichText::new(preset.as_deref().unwrap_or("Custom")).size(13.5).color(WHITE))
+            .width(170.0)
             .height(420.0)
             .show_ui(ui, |ui| {
                 let list: Vec<(u64, String)> = self.st.profiles_for(mic).map(|p| (p.id, p.name.clone())).collect();
@@ -604,80 +592,16 @@ impl App {
                         self.sel_band = None;
                     }
                 }
-            });
-        let icon = |ui: &mut Ui, glyph: &str, tip: &str| flat(ui, RichText::new(glyph).size(15.0).color(DIM)).on_hover_text(tip).clicked();
+            })
+            .response
+            .on_hover_text("Load a preset as this setup's EQ curve. It replaces the current curve (Ctrl+Z undoes it). Editing afterwards never changes the preset.");
         let text_btn =
             |ui: &mut Ui, label: &str, tip: &str| flat(ui, RichText::new(label).size(12.5).color(DIM)).on_hover_text(tip).clicked();
-        if icon(ui, "+", "New flat profile") {
-            let id = self.st.new_id();
-            let n = self.st.unique_name(if mic { "My voice" } else { "My sound" });
-            self.st.profiles.push(Profile {
-                id,
-                name: n.clone(),
-                tone: Tone::default(),
-                bands: vec![],
-                mic,
-            });
-            self.st.chain_mut(&self.target).profile = Some(id);
-            self.rename = Some(n);
-        }
-        if icon(ui, "⧉", "Duplicate") {
-            let src = pid.and_then(|id| self.st.profile(id)).cloned().unwrap_or(Profile {
-                id: 0,
-                name: "Flat".into(),
-                tone: Tone::default(),
-                bands: vec![],
-                mic,
-            });
-            let id = self.st.new_id();
-            let n = self.st.unique_name(&format!("{} copy", src.name));
-            self.st.profiles.push(Profile { id, name: n, mic, ..src });
-            self.st.chain_mut(&self.target).profile = Some(id);
-        }
-        if pid.is_some() && icon(ui, "✎", "Rename") {
-            self.rename = Some(name.clone());
-        }
-        if let Some(id) = pid
-            && self.st.profiles_for(mic).count() > 1
-            && icon(ui, "🗑", "Delete profile (Ctrl+Z brings it back)")
-        {
-            self.st.delete_profile(id);
-            let first = self.st.profiles_for(mic).next().map(|p| p.id);
-            self.st.chain_mut(&self.target).profile = first;
-            self.notify(format!("Deleted {name}"), false);
-        }
-        if text_btn(ui, "Import", "Import an EQ file (Equalizer APO, AutoEq, REW, CSV) as a profile") {
+        if text_btn(ui, "Import", "Import an EQ file (Equalizer APO, AutoEq, REW, CSV) as a new preset") {
             self.import(false);
         }
         if text_btn(ui, "Export", "Export the full chain as ParametricEQ.txt for other apps") {
             self.export();
-        }
-        // Unsaved edits: shown in this row so nothing above the EQ moves.
-        if let Some(id) = pid
-            && let Some(cur) = self.st.profile(id).cloned()
-        {
-            let base = self.profile_base.entry(id).or_insert_with(|| cur.clone()).clone();
-            if base.tone != cur.tone || base.bands != cur.bands {
-                ui.label(RichText::new("\u{25CF} unsaved").size(12.5).color(WARN))
-                    .on_hover_text(format!("\"{}\" has changes that aren't saved yet", cur.name));
-                if flat(ui, RichText::new("Save").size(12.5).color(self.accent))
-                    .on_hover_text("Keep these changes in the profile")
-                    .clicked()
-                {
-                    self.profile_base.insert(id, cur.clone());
-                    self.notify(format!("Saved {}", cur.name), false);
-                }
-                if flat(ui, RichText::new("Revert").size(12.5).color(DIM))
-                    .on_hover_text("Go back to the profile as it was last saved")
-                    .clicked()
-                {
-                    if let Some(p) = self.st.profile_mut(id) {
-                        p.tone = base.tone;
-                        p.bands = base.bands.clone();
-                    }
-                    self.sel_band = None;
-                }
-            }
         }
     }
 
@@ -699,7 +623,7 @@ impl App {
             );
             ui.add_space(18.0);
             ui.vertical(|ui| {
-                caption(ui, "Presets");
+                caption(ui, "Presets (EQ curve)");
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -1470,6 +1394,7 @@ impl App {
                 tone: Tone::default(),
                 bands: parsed.bands,
                 mic,
+                private: false,
             });
             self.st.chain_mut(&self.target).profile = Some(id);
             self.st.settings.advanced = true;
