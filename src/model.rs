@@ -731,11 +731,11 @@ impl State {
     }
 
     /// Keep every active setup equal to the sound it is applied to (edits save
-    /// themselves), make sure each output / microphone has a setup, and drop
-    /// private profiles nothing uses any more.
+    /// themselves) and drop private profiles nothing uses any more. Never
+    /// creates setups automatically — setups are only created explicitly by the user.
     pub fn sync_setups(&mut self) {
         self.adopt_owned_setups();
-        self.sync_target(&Target::Global, true);
+        self.sync_target(&Target::Global);
         let devs: Vec<Target> = self
             .devices
             .iter()
@@ -743,34 +743,24 @@ impl State {
             .map(|d| Target::Device(d.id.clone()))
             .collect();
         for t in &devs {
-            self.sync_target(t, false);
+            self.sync_target(t);
         }
         let mics: Vec<Target> = self.mics.iter().map(|m| Target::Mic(m.id.clone())).collect();
         for t in &mics {
-            self.sync_target(t, true);
+            self.sync_target(t);
         }
         self.gc_private();
     }
 
-    fn sync_target(&mut self, t: &Target, create: bool) {
+    fn sync_target(&mut self, t: &Target) {
         let mic = t.is_mic();
         let chain = self.chain(t).clone();
         let active = self.active_setup_for(t).filter(|id| self.setups.iter().any(|x| x.id == *id && x.mic == mic));
-        match active {
-            Some(id) => {
-                if let Some(x) = self.setups.iter_mut().find(|x| x.id == id)
-                    && x.chain != chain
-                {
-                    x.chain = chain;
-                }
-            }
-            None if create => {
-                let id = self.new_id();
-                let name = self.unique_setup_name(if mic { "My mic" } else { "My sound" }, mic);
-                self.setups.push(Setup { id, name, chain, mic });
-                self.set_active_setup(t, Some(id));
-            }
-            None => {}
+        if let Some(id) = active
+            && let Some(x) = self.setups.iter_mut().find(|x| x.id == id)
+            && x.chain != chain
+        {
+            x.chain = chain;
         }
     }
 
@@ -784,7 +774,7 @@ impl State {
         let mut targets = vec![Target::Global];
         targets.extend(self.mics.iter().map(|m| Target::Mic(m.id.clone())));
         for t in &targets {
-            self.sync_target(t, false);
+            self.sync_target(t);
         }
         for i in 0..self.setups.len() {
             let sid = self.setups[i].id;

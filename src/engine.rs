@@ -305,8 +305,13 @@ mod tests {
     #[test]
     fn setups_own_their_eq_and_presets_stay_untouched() {
         let mut s = State::default();
-        s.sync_setups();
         let t = Target::Global;
+        // sync_setups must never auto-create setups behind the user's back.
+        s.mic_mut("{mic-1}", "Mic 1");
+        s.sync_setups();
+        assert!(s.setups.is_empty());
+
+        let a = s.add_setup(&t, "Mine");
         let preset = s.find_profile("bass boost").unwrap();
         s.global.profile = Some(preset);
         let before = s.profile(preset).unwrap().clone();
@@ -320,7 +325,7 @@ mod tests {
         assert_ne!(mine, preset);
         assert!(s.profile(mine).unwrap().private);
         // The active setup followed the edit.
-        let a = s.active_setup.unwrap();
+        assert_eq!(s.active_setup, Some(a));
         assert_eq!(s.setups.iter().find(|x| x.id == a).unwrap().chain.profile, Some(mine));
         // A second setup is independent of the first.
         let b = s.add_setup(&t, "Other");
@@ -328,11 +333,12 @@ mod tests {
         assert_ne!(other, mine);
         s.profile_mut(other).unwrap().tone.bass = -5.0;
         assert_ne!(s.profile(mine).unwrap().tone.bass, -5.0);
-        // Deleting a setup frees its private profile.
+        // Deleting a setup frees its private profile and never recreates a setup.
         s.apply_setup(&t, a);
         s.delete_setup(b);
         s.sync_setups();
         assert!(s.profile(other).is_none());
+        assert_eq!(s.setups.len(), 1);
         // Private profiles never show up as presets.
         assert!(s.profiles_for(false).all(|p| !p.private));
     }

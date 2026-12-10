@@ -1250,10 +1250,6 @@ fn setup_cmd(c: &mut Ctx, cmd: SetupCmd) -> Result<()> {
             Ok(())
         }
         SetupCmd::Rm { setup, device } => {
-            let count = c.state.setups.iter().filter(|x| x.mic == mic).count();
-            if count <= 1 {
-                bail!("cannot delete the last setup");
-            }
             let t = c.target(&device, false)?;
             let id = c.find_setup(&setup)?;
             let name = c.state.setup(id).unwrap().name.clone();

@@ -31,7 +31,6 @@ impl App {
         let active = self.st.active_setup_for(&target).filter(|id| self.st.setups.iter().any(|x| x.id == *id && x.mic == mic));
         let active_name = active.and_then(|id| self.st.setups.iter().find(|x| x.id == id)).map(|x| x.name.clone());
 
-        let count = self.st.setups.iter().filter(|x| x.mic == mic).count();
         let mut act = None;
         ui.horizontal(|ui| {
             ui.add_space(14.0);
@@ -69,7 +68,7 @@ impl App {
                 if icon(ui, "✎", "Rename") {
                     act = Some("rename");
                 }
-                if count > 1 && icon(ui, "🗑", "Delete setup (Ctrl+Z brings it back)") {
+                if icon(ui, "🗑", "Delete setup (Ctrl+Z brings it back)") {
                     act = Some("delete");
                 }
             }
@@ -138,7 +137,7 @@ impl App {
                         start_rename = Some((id, name.clone()));
                         ui.close();
                     }
-                    if count > 1 && ui.button("Remove").clicked() {
+                    if ui.button("Remove").clicked() {
                         remove = Some(id);
                         ui.close();
                     }
