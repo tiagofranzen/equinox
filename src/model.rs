@@ -314,6 +314,7 @@ pub enum Trigger {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Action {
+    UseSetup { target: Target, setup: u64 },
     UseProfile { target: Target, profile: u64 },
     Bypass { on: bool },
     Strength { target: Target, value: f32 },
@@ -499,19 +500,80 @@ impl State {
         name
     }
 
-    /// The setup `target` (the global output chain or a microphone) follows.
+    /// The setup `target` (the global output chain, an owned output device, or a microphone) follows.
     pub fn active_setup_for(&self, target: &Target) -> Option<u64> {
         match target {
             Target::Mic(id) => self.mic(id).and_then(|d| d.active_setup),
+            Target::Device(id) if self.owns_chain(target) => self.device(id).and_then(|d| d.active_setup),
             _ => self.active_setup,
         }
     }
 
-    fn set_active_setup(&mut self, target: &Target, id: Option<u64>) {
+    pub fn set_active_setup(&mut self, target: &Target, id: Option<u64>) {
+        // Ensure at most one target live-syncs to the same setup at a time.
+        if let Some(sid) = id {
+            if !target.is_mic() {
+                if !matches!(target, Target::Global) && self.active_setup == Some(sid) {
+                    self.active_setup = None;
+                    let c = self.global.clone();
+                    self.global = self.own_chain(c);
+                }
+                let dev_ids: Vec<String> = self
+                    .devices
+                    .iter()
+                    .filter(|d| d.active_setup == Some(sid) && *target != Target::Device(d.id.clone()))
+                    .map(|d| d.id.clone())
+                    .collect();
+                for did in dev_ids {
+                    let c = self.device(&did).map(|d| d.chain.clone()).unwrap_or_default();
+                    let owned = self.own_chain(c);
+                    if let Some(d) = self.devices.iter_mut().find(|d| d.id == did) {
+                        d.active_setup = None;
+                        d.chain = owned;
+                    }
+                }
+            } else {
+                let mic_ids: Vec<String> = self
+                    .mics
+                    .iter()
+                    .filter(|m| m.active_setup == Some(sid) && *target != Target::Mic(m.id.clone()))
+                    .map(|m| m.id.clone())
+                    .collect();
+                for mid in mic_ids {
+                    let c = self.mic(&mid).map(|m| m.chain.clone()).unwrap_or_default();
+                    let owned = self.own_chain(c);
+                    if let Some(m) = self.mics.iter_mut().find(|m| m.id == mid) {
+                        m.active_setup = None;
+                        m.chain = owned;
+                    }
+                }
+            }
+        }
         match target {
             Target::Mic(m) => self.mic_mut(m, "").active_setup = id,
+            Target::Device(d) if self.owns_chain(target) => self.device_mut(d, "").active_setup = id,
             _ => self.active_setup = id,
         }
+    }
+
+    pub fn setup(&self, id: u64) -> Option<&Setup> {
+        self.setups.iter().find(|x| x.id == id)
+    }
+
+    /// Find a setup by name (exact, then prefix, then substring; case-insensitive).
+    pub fn find_setup(&self, query: &str, mic: bool) -> Option<u64> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        let pool: Vec<&Setup> = self.setups.iter().filter(|x| x.mic == mic).collect();
+        if let Some(x) = pool.iter().find(|x| x.name.to_lowercase() == q) {
+            return Some(x.id);
+        }
+        if let Some(x) = pool.iter().find(|x| x.name.to_lowercase().starts_with(&q)) {
+            return Some(x.id);
+        }
+        pool.iter().find(|x| x.name.to_lowercase().contains(&q)).map(|x| x.id)
     }
 
     /// Save the target's current chain as a new setup and make it the active one.
@@ -600,11 +662,18 @@ impl State {
         if self.active_setup == Some(id) {
             self.active_setup = None;
         }
+        for d in &mut self.devices {
+            if d.active_setup == Some(id) {
+                d.active_setup = None;
+            }
+        }
         for m in &mut self.mics {
             if m.active_setup == Some(id) {
                 m.active_setup = None;
             }
         }
+        self.rules
+            .retain(|r| !matches!(&r.action, Action::UseSetup { setup, .. } if *setup == id));
     }
 
     /// A copy of a profile that belongs to whoever holds the copy.
@@ -666,9 +735,18 @@ impl State {
     /// private profiles nothing uses any more.
     pub fn sync_setups(&mut self) {
         self.adopt_owned_setups();
-        let mut targets = vec![Target::Global];
-        targets.extend(self.mics.iter().map(|m| Target::Mic(m.id.clone())));
-        for t in &targets {
+        self.sync_target(&Target::Global, true);
+        let devs: Vec<Target> = self
+            .devices
+            .iter()
+            .filter(|d| !d.follow_global)
+            .map(|d| Target::Device(d.id.clone()))
+            .collect();
+        for t in &devs {
+            self.sync_target(t, false);
+        }
+        let mics: Vec<Target> = self.mics.iter().map(|m| Target::Mic(m.id.clone())).collect();
+        for t in &mics {
             self.sync_target(t, true);
         }
         self.gc_private();

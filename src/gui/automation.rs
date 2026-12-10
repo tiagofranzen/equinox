@@ -110,7 +110,7 @@ impl App {
                     self.st.settings.hotkeys = on;
                 }
                 ui.add_space(6.0);
-                for (k, d) in [("Ctrl + Alt + E", "Toggle EQ / bypass"), ("Ctrl + Alt + .", "Next profile"), ("Ctrl + Alt + ,", "Previous profile")] {
+                for (k, d) in [("Ctrl + Alt + E", "Toggle EQ / bypass"), ("Ctrl + Alt + .", "Next setup"), ("Ctrl + Alt + ,", "Previous setup")] {
                     ui.horizontal(|ui| {
                         ui.allocate_ui_with_layout(vec2(140.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.label(RichText::new(k).monospace().color(WHITE));
@@ -126,7 +126,8 @@ impl App {
         let mut op = RuleOp::None;
         let active = self.active_rules.contains(&r.id);
         let devices: Vec<AudioDevice> = self.devices.clone();
-        // Rules act on outputs, so they offer output profiles.
+        // Rules act on outputs, so they offer output setups and profiles.
+        let setups: Vec<(u64, String)> = self.st.setups.iter().filter(|x| !x.mic).map(|x| (x.id, x.name.clone())).collect();
         let profiles: Vec<(u64, String)> = self.st.profiles_for(false).map(|p| (p.id, p.name.clone())).collect();
         let per_device = self.st.mode == Mode::PerDevice;
         let accent = self.accent;
@@ -254,12 +255,13 @@ impl App {
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(vec2(46.0, 24.0), Layout::left_to_right(Align::Center), |ui| caption(ui, "Then"));
                 let kind = match r.action {
-                    Action::UseProfile { .. } => 0,
-                    Action::Bypass { .. } => 1,
-                    Action::Strength { .. } => 2,
+                    Action::UseSetup { .. } => 0,
+                    Action::UseProfile { .. } => 1,
+                    Action::Bypass { .. } => 2,
+                    Action::Strength { .. } => 3,
                 };
                 let mut k = kind;
-                let names = ["Use profile", "Bypass / force EQ", "Correction strength"];
+                let names = ["Use setup", "Use profile", "Bypass / force EQ", "Correction strength"];
                 egui::ComboBox::from_id_salt(("act", r.id))
                     .width(170.0)
                     .selected_text(names[k])
@@ -270,11 +272,15 @@ impl App {
                     });
                 if k != kind {
                     r.action = match k {
-                        0 => Action::UseProfile {
+                        0 => Action::UseSetup {
+                            target: Target::Global,
+                            setup: setups.first().map(|s| s.0).unwrap_or(0),
+                        },
+                        1 => Action::UseProfile {
                             target: Target::Global,
                             profile: profiles.first().map(|p| p.0).unwrap_or(0),
                         },
-                        1 => Action::Bypass { on: true },
+                        2 => Action::Bypass { on: true },
                         _ => Action::Strength {
                             target: Target::Global,
                             value: 0.5,
@@ -305,6 +311,22 @@ impl App {
                         });
                 };
                 match &mut r.action {
+                    Action::UseSetup { target, setup } => {
+                        let name = setups
+                            .iter()
+                            .find(|s| s.0 == *setup)
+                            .map(|s| s.1.clone())
+                            .unwrap_or("Choose…".into());
+                        egui::ComboBox::from_id_salt(("setup", r.id))
+                            .width(170.0)
+                            .selected_text(name)
+                            .show_ui(ui, |ui| {
+                                for (id, n) in &setups {
+                                    ui.selectable_value(setup, *id, n);
+                                }
+                            });
+                        target_combo(ui, target, ("tgt", r.id));
+                    }
                     Action::UseProfile { target, profile } => {
                         let name = profiles
                             .iter()

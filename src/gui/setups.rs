@@ -13,8 +13,13 @@ use super::theme::*;
 impl App {
     pub fn setups_panel(&mut self, ui: &mut Ui) {
         let accent = self.accent;
-        // Output setups follow the global chain; microphone setups the selected mic.
-        let target = if self.target.is_mic() { self.target.clone() } else { Target::Global };
+        // Output setups follow the active output chain (per-device when detached,
+        // otherwise global); microphone setups follow the selected microphone.
+        let target = if self.target.is_mic() || self.st.owns_chain(&self.target) {
+            self.target.clone()
+        } else {
+            Target::Global
+        };
         let mic = target.is_mic();
         ui.add_space(14.0);
         ui.horizontal(|ui| {
@@ -48,7 +53,7 @@ impl App {
             ui.label(RichText::new("Changes save automatically").size(11.5).color(FAINT));
         });
         ui.add_space(4.0);
-        // Toolbar: copy, rename, delete (with a setup selected), then import / export.
+        // Toolbar: duplicate, rename, delete (with a setup selected), then import / export.
         ui.horizontal_wrapped(|ui| {
             ui.add_space(8.0);
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -58,6 +63,9 @@ impl App {
                 ui.label(RichText::new("Select a setup to duplicate, rename or delete it").size(11.5).color(FAINT));
             }
             if active.is_some() {
+                if icon(ui, "⧉", "Duplicate") {
+                    act = Some("duplicate");
+                }
                 if icon(ui, "✎", "Rename") {
                     act = Some("rename");
                 }
@@ -74,13 +82,28 @@ impl App {
         });
         ui.add_space(6.0);
 
+        let items: Vec<(u64, String)> = self.st.setups.iter().filter(|x| x.mic == mic).map(|x| (x.id, x.name.clone())).collect();
         let mut pick = None;
+        let mut duplicate = None;
         let mut remove = None;
         let mut start_rename = None;
+        let mut commit_rename: Option<(u64, Option<String>)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 40.0).show(ui, |ui| {
-            for x in self.st.setups.iter().filter(|x| x.mic == mic) {
-                let selected = active == Some(x.id);
-                if self.setup_rename.as_ref().is_some_and(|(id, _)| *id == x.id) {
+            for (id, name) in &items {
+                let id = *id;
+                let selected = active == Some(id);
+                if let Some((rid, buf)) = &mut self.setup_rename
+                    && *rid == id
+                {
+                    let r = ui.add(egui::TextEdit::singleline(buf).desired_width(ui.available_width() - 12.0));
+                    r.request_focus();
+                    let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                    if esc {
+                        commit_rename = Some((id, None));
+                    } else if enter || r.lost_focus() {
+                        let new = buf.trim().to_string();
+                        commit_rename = Some((id, (!new.is_empty()).then_some(new)));
+                    }
                     continue;
                 }
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 6.0, 34.0), Sense::click());
@@ -90,62 +113,68 @@ impl App {
                 } else if resp.hovered() {
                     painter.rect(rect, 8.0, RAISED, Stroke::new(1.0, FAINT), egui::StrokeKind::Inside);
                 }
-                painter.text(
-                    rect.left_center() + vec2(12.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    x.name.clone(),
-                    egui::FontId::proportional(13.5),
-                    if selected { WHITE } else { TEXT },
+                let text_rect = rect.shrink2(vec2(12.0, 0.0));
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(text_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(name).size(13.5).color(if selected { WHITE } else { TEXT }))
+                                .truncate()
+                                .selectable(false),
+                        );
+                    },
                 );
                 if resp.clicked() {
-                    pick = Some(x.id);
+                    pick = Some(id);
                 }
                 resp.context_menu(|ui| {
+                    if ui.button("Duplicate").clicked() {
+                        duplicate = Some(id);
+                        ui.close();
+                    }
                     if ui.button("Rename").clicked() {
-                        start_rename = Some((x.id, x.name.clone()));
+                        start_rename = Some((id, name.clone()));
                         ui.close();
                     }
                     if count > 1 && ui.button("Remove").clicked() {
-                        remove = Some(x.id);
+                        remove = Some(id);
                         ui.close();
                     }
                 });
-                resp.on_hover_text("Click to switch. Right-click for more.");
+                resp.on_hover_text(format!("{name}\nClick to switch. Right-click for more."));
             }
-            // The one being renamed shows a text box in place.
-            if let Some((id, buf)) = &mut self.setup_rename {
-                let id = *id;
-                let r = ui.add(egui::TextEdit::singleline(buf).desired_width(ui.available_width() - 12.0));
-                r.request_focus();
-                let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-                if enter || r.lost_focus() {
-                    let new = buf.trim().to_string();
-                    if !new.is_empty()
-                        && !esc
-                        && let Some(x) = self.st.setups.iter_mut().find(|x| x.id == id)
-                    {
-                        x.name = new;
-                    }
-                    self.setup_rename = None;
-                } else if esc {
-                    self.setup_rename = None;
-                }
-            }
-            if !self.st.setups.iter().any(|x| x.mic == mic) {
+            if items.is_empty() {
                 ui.label(
                     RichText::new(if mic {
-                    "Save this microphone's sound with +, for example one for calls and one for recording."
-                } else {
-                    "Save your current sound with +, for example one per pair of headphones or your speakers."
-                })
-                        .size(12.0)
-                        .color(DIM),
+                        "Save this microphone's sound with +, for example one for calls and one for recording."
+                    } else {
+                        "Save your current sound with +, for example one per pair of headphones or your speakers."
+                    })
+                    .size(12.0)
+                    .color(DIM),
                 );
             }
         });
 
+        if let Some((id, new_name)) = commit_rename {
+            if let Some(new) = new_name
+                && let Some(x) = self.st.setups.iter_mut().find(|x| x.id == id)
+            {
+                x.name = new;
+            }
+            self.setup_rename = None;
+        }
         if let Some(id) = pick {
             self.st.apply_setup(&target, id);
+            self.sel_band = None;
+        }
+        if let Some(id) = duplicate
+            && let Some(nid) = self.st.duplicate_setup(&target, id)
+        {
+            let name = self.st.setup(nid).map(|x| x.name.clone()).unwrap_or_default();
+            self.setup_rename = Some((nid, name));
             self.sel_band = None;
         }
         if let Some(r) = start_rename {
@@ -160,6 +189,15 @@ impl App {
                 let id = self.st.add_setup(&target, &format!("Setup {n}"));
                 let name = self.st.setups.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap_or_default();
                 self.setup_rename = Some((id, name));
+            }
+            Some("duplicate") => {
+                if let Some(id) = active
+                    && let Some(nid) = self.st.duplicate_setup(&target, id)
+                {
+                    let name = self.st.setup(nid).map(|x| x.name.clone()).unwrap_or_default();
+                    self.setup_rename = Some((nid, name));
+                    self.sel_band = None;
+                }
             }
             Some("rename") => {
                 if let (Some(id), Some(name)) = (active, active_name) {

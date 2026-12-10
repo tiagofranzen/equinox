@@ -120,6 +120,12 @@ enum Cmd {
         #[arg(short, long, global = true)]
         device: Option<String>,
     },
+    /// Manage saved setups (complete chains: profile, correction, strength, preamp, balance).
+    #[command(alias = "setups")]
+    Setup {
+        #[command(subcommand)]
+        cmd: Option<SetupCmd>,
+    },
     /// Create, copy, rename or delete profiles.
     Profile {
         #[command(subcommand)]
@@ -184,7 +190,7 @@ enum Cmd {
     Open,
     /// Re-write the Equalizer APO config from the saved state.
     Apply,
-    /// Install the latest release from GitHub (or just look with --check).
+    /// Check GitHub for a newer upstream release (this fork never self-updates).
     Update {
         #[arg(long)]
         check: bool,
@@ -223,6 +229,57 @@ enum BandCmd {
     Rm { index: usize },
     /// Remove all bands.
     Clear,
+}
+
+#[derive(Subcommand)]
+enum SetupCmd {
+    /// List saved setups.
+    List {
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Switch to a saved setup.
+    Use {
+        setup: String,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Save the current sound as a new setup.
+    New {
+        name: String,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Duplicate a saved setup and switch to the copy.
+    #[command(alias = "copy")]
+    Duplicate {
+        setup: String,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Rename a saved setup.
+    Rename {
+        setup: String,
+        name: String,
+    },
+    /// Delete a saved setup.
+    Rm {
+        setup: String,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Import a .setup.json file and switch to it.
+    Import {
+        file: PathBuf,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Export a setup as a .setup.json file (or stdout).
+    Export {
+        setup: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -461,6 +518,13 @@ impl Ctx {
         }
     }
 
+    /// A setup by name, matching the kind (output or microphone) the command is about.
+    fn find_setup(&self, query: &str) -> Result<u64> {
+        self.state
+            .find_setup(query, self.mic.is_some())
+            .ok_or_else(|| anyhow!("no setup matches '{query}' (see `eqx setup list`)"))
+    }
+
     /// A profile by name, preferring the kind (output or microphone) the command is about.
     fn find_profile(&self, query: &str) -> Result<u64> {
         self.state
@@ -678,6 +742,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Band { cmd, profile, device } => band(&mut c, cmd, &profile, &device),
+        Cmd::Setup { cmd } => setup_cmd(&mut c, cmd.unwrap_or(SetupCmd::List { device: None })),
         Cmd::Profile { cmd } => profile_cmd(&mut c, cmd),
         Cmd::Import {
             file,
@@ -826,42 +891,24 @@ fn run(cli: Cli) -> Result<()> {
             c.print(|| "applied".into(), || json!({"applied": true}));
             Ok(())
         }
-        Cmd::Update { check } => {
+        Cmd::Update { check: _ } => {
             let current = equinox::update::current_version();
             let Some(rel) = equinox::update::check().map_err(|e| anyhow!(e))? else {
                 c.print(
                     || format!("equinox {current} is the latest release"),
-                    || json!({"current": current, "available": null}),
+                    || json!({"current": current, "available": null, "self_update": false}),
                 );
                 return Ok(());
             };
-            if check {
-                c.print(
-                    || {
-                        format!(
-                            "equinox {} is available (you have {current}); run `eqx update` to install it",
-                            rel.version
-                        )
-                    },
-                    || json!({"current": current, "available": rel.version}),
-                );
-                return Ok(());
-            }
-            eprintln!("Downloading equinox {}…", rel.version);
-            // The tray agent is stopped for the swap; bring it back if it was running.
-            let agent = sys::agent_running();
-            equinox::update::install(&rel, |_| {}).map_err(|e| anyhow!(e))?;
-            if agent {
-                sys::start_agent();
-            }
+            let url = equinox::update::RELEASES_PAGE;
             c.print(
                 || {
                     format!(
-                        "updated to equinox {} (an open equinox window keeps the old version until you reopen it)",
+                        "equinox {} is available upstream (you have {current}). This fork doesn't self-update; see {url}",
                         rel.version
                     )
                 },
-                || json!({"updated": rel.version}),
+                || json!({"current": current, "available": rel.version, "self_update": false, "releases_url": url}),
             );
             Ok(())
         }
@@ -1095,6 +1142,161 @@ fn band(c: &mut Ctx, cmd: BandCmd, profile: &Option<String>, device: &Option<Str
         || serde_json::to_value(&p).unwrap(),
     );
     Ok(())
+}
+
+fn setup_cmd(c: &mut Ctx, cmd: SetupCmd) -> Result<()> {
+    let mic = c.mic.is_some();
+    match cmd {
+        SetupCmd::List { device } => {
+            let t = c.target(&device, false)?;
+            let active = c.state.active_setup_for(&t);
+            let list: Vec<&equinox::model::Setup> = c.state.setups.iter().filter(|x| x.mic == mic).collect();
+            c.print(
+                || {
+                    if list.is_empty() {
+                        return "no setups saved".into();
+                    }
+                    list.iter()
+                        .map(|x| {
+                            let mark = if active == Some(x.id) { "*" } else { " " };
+                            let corr = x
+                                .chain
+                                .correction
+                                .as_ref()
+                                .map(|cr| format!("  + {} ({:.0}%)", cr.name, x.chain.strength * 100.0))
+                                .unwrap_or_default();
+                            format!("{mark} {}{corr}", x.name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                },
+                || {
+                    json!(list
+                        .iter()
+                        .map(|x| json!({
+                            "id": x.id,
+                            "name": x.name,
+                            "mic": x.mic,
+                            "active": active == Some(x.id),
+                            "correction": x.chain.correction.as_ref().map(|cr| &cr.name),
+                            "strength": x.chain.strength,
+                        }))
+                        .collect::<Vec<_>>())
+                },
+            );
+            Ok(())
+        }
+        SetupCmd::Use { setup, device } => {
+            let t = c.target(&device, true)?;
+            let id = c.find_setup(&setup)?;
+            let name = c.state.setup(id).unwrap().name.clone();
+            c.state.apply_setup(&t, id);
+            if mic {
+                c.state.mic_bypass = false;
+            } else {
+                c.state.bypass = false;
+            }
+            c.state.sync_setups();
+            c.commit()?;
+            c.print(
+                || format!("setup '{name}' → {}", c.target_name(&t)),
+                || json!({"setup": name, "id": id, "target": c.target_name(&t)}),
+            );
+            Ok(())
+        }
+        SetupCmd::New { name, device } => {
+            let t = c.target(&device, true)?;
+            let id = c.state.add_setup(&t, &name);
+            let final_name = c.state.setup(id).unwrap().name.clone();
+            c.state.sync_setups();
+            c.commit()?;
+            c.print(
+                || format!("created setup '{final_name}'"),
+                || json!({"setup": final_name, "id": id}),
+            );
+            Ok(())
+        }
+        SetupCmd::Duplicate { setup, device } => {
+            let t = c.target(&device, true)?;
+            let src = c.find_setup(&setup)?;
+            let id = c
+                .state
+                .duplicate_setup(&t, src)
+                .ok_or_else(|| anyhow!("couldn't duplicate setup"))?;
+            let final_name = c.state.setup(id).unwrap().name.clone();
+            c.state.sync_setups();
+            c.commit()?;
+            c.print(
+                || format!("duplicated setup as '{final_name}'"),
+                || json!({"setup": final_name, "id": id}),
+            );
+            Ok(())
+        }
+        SetupCmd::Rename { setup, name } => {
+            let id = c.find_setup(&setup)?;
+            let new = name.trim().to_string();
+            if new.is_empty() {
+                bail!("name cannot be empty");
+            }
+            let old = c.state.setup(id).unwrap().name.clone();
+            if let Some(x) = c.state.setups.iter_mut().find(|x| x.id == id) {
+                x.name = new.clone();
+            }
+            c.commit()?;
+            c.print(
+                || format!("renamed setup '{old}' → '{new}'"),
+                || json!({"id": id, "old": old, "name": new}),
+            );
+            Ok(())
+        }
+        SetupCmd::Rm { setup, device } => {
+            let count = c.state.setups.iter().filter(|x| x.mic == mic).count();
+            if count <= 1 {
+                bail!("cannot delete the last setup");
+            }
+            let t = c.target(&device, false)?;
+            let id = c.find_setup(&setup)?;
+            let name = c.state.setup(id).unwrap().name.clone();
+            if c.state.active_setup_for(&t) == Some(id)
+                && let Some(next) = c.state.setups.iter().find(|x| x.mic == mic && x.id != id).map(|x| x.id)
+            {
+                c.state.apply_setup(&t, next);
+            }
+            c.state.delete_setup(id);
+            c.state.sync_setups();
+            c.commit()?;
+            c.print(|| format!("deleted setup '{name}'"), || json!({"deleted": name, "id": id}));
+            Ok(())
+        }
+        SetupCmd::Import { file, device } => {
+            let t = c.target(&device, true)?;
+            let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+            let id = c.state.import_setup(&t, &text).map_err(|e| anyhow!(e))?;
+            let name = c.state.setup(id).unwrap().name.clone();
+            c.state.sync_setups();
+            c.commit()?;
+            c.print(
+                || format!("imported setup '{name}' → {}", c.target_name(&t)),
+                || json!({"setup": name, "id": id}),
+            );
+            Ok(())
+        }
+        SetupCmd::Export { setup, out } => {
+            let id = c.find_setup(&setup)?;
+            let json = c.state.export_setup(id).ok_or_else(|| anyhow!("couldn't export setup"))?;
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, &json).with_context(|| format!("writing {}", path.display()))?;
+                    c.print(
+                        || format!("exported setup to {}", path.display()),
+                        || json!({"file": path.display().to_string()}),
+                    );
+                }
+                None => println!("{json}"),
+            }
+            Ok(())
+        }
+    }
 }
 
 fn profile_cmd(c: &mut Ctx, cmd: ProfileCmd) -> Result<()> {
@@ -1523,6 +1725,13 @@ pub fn rule_text(s: &State, devices: &[AudioDevice], r: &equinox::model::Rule) -
         Target::Device(id) | Target::Mic(id) => dev_name(id),
     };
     let what = match &r.action {
+        Action::UseSetup { target: t, setup } => {
+            format!(
+                "use setup {} on {}",
+                s.setup(*setup).map(|x| x.name.as_str()).unwrap_or("?"),
+                target(t)
+            )
+        }
         Action::UseProfile { target: t, profile } => {
             format!(
                 "use {} on {}",

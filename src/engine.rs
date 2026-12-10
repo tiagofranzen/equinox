@@ -61,6 +61,12 @@ pub fn effective(state: &State, ctx: &Context) -> (State, Vec<u64>) {
     for r in state.rules.iter().filter(|r| r.enabled && rule_active(r, ctx)) {
         active.push(r.id);
         match &r.action {
+            Action::UseSetup { target, setup } => {
+                if let Some(x) = s.setups.iter().find(|x| x.id == *setup && !x.mic).cloned() {
+                    *s.chain_mut(target) = x.chain;
+                    s.set_active_setup(target, Some(*setup));
+                }
+            }
             Action::UseProfile { target, profile } => {
                 if s.profile(*profile).is_some() {
                     s.chain_mut(target).profile = Some(*profile);
@@ -419,5 +425,46 @@ mod tests {
         let r = resolve(&s, &s.global);
         assert!((r.correction[0].gain - 3.0).abs() < 1e-6);
         assert!((r.preamp + 3.0).abs() < 0.11);
+    }
+
+    #[test]
+    fn setup_rules_and_per_device_setups() {
+        let mut s = State::default();
+        s.sync_setups();
+        let a = s.add_setup(&Target::Global, "Headphones");
+        s.global.balance = 2.0;
+        s.sync_setups();
+        let b = s.add_setup(&Target::Global, "Speakers");
+        s.global.balance = -1.5;
+        s.sync_setups();
+        assert_eq!(s.find_setup("head", false), Some(a));
+
+        // Rule switches to setup A.
+        let rid = s.new_id();
+        s.rules.push(Rule {
+            id: rid,
+            name: "Night".into(),
+            enabled: true,
+            trigger: Trigger::TimeRange {
+                start: "22:00".into(),
+                end: "07:00".into(),
+            },
+            action: Action::UseSetup {
+                target: Target::Global,
+                setup: a,
+            },
+        });
+        let (eff, active) = effective(&s, &Context { minutes: 23 * 60, ..Default::default() });
+        assert_eq!(active, vec![rid]);
+        assert_eq!(eff.active_setup, Some(a));
+        assert!((eff.global.balance - 2.0).abs() < 1e-6);
+
+        // Detached device tracks its own active setup independently of Global.
+        s.detach_device("{dev-1}", "DAC");
+        let dev = Target::Device("{dev-1}".into());
+        s.apply_setup(&dev, a);
+        assert_eq!(s.active_setup_for(&dev), Some(a));
+        assert_eq!(s.active_setup_for(&Target::Global), Some(b));
+        assert!((s.chain(&dev).balance - 2.0).abs() < 1e-6);
     }
 }

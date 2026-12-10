@@ -37,7 +37,7 @@ impl App {
                     }
                 }
                 let mut hk = self.st.settings.hotkeys;
-                if switch_row(ui, &mut hk, self.accent, "Global hotkeys", "Ctrl+Alt+E bypass · Ctrl+Alt+. / , next / previous profile") {
+                if switch_row(ui, &mut hk, self.accent, "Global hotkeys", "Ctrl+Alt+E bypass · Ctrl+Alt+. / , next / previous setup") {
                     self.st.settings.hotkeys = hk;
                 }
             });

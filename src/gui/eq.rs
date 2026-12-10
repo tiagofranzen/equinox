@@ -342,7 +342,7 @@ impl App {
         // Active rules that touch what's shown (rules only ever act on outputs).
         for r in self.st.rules.iter().filter(|r| !mic && self.active_rules.contains(&r.id)) {
             let touches = match &r.action {
-                Action::UseProfile { target, .. } | Action::Strength { target, .. } => {
+                Action::UseSetup { target, .. } | Action::UseProfile { target, .. } | Action::Strength { target, .. } => {
                     *target == self.target || (*target == Target::Global && !self.st.owns_chain(&self.target))
                 }
                 Action::Bypass { .. } => true,
@@ -430,6 +430,9 @@ impl App {
                         continue;
                     };
                     let what = match &r.action {
+                        Action::UseSetup { setup, .. } => {
+                            format!("using setup {}", self.st.setup(*setup).map(|x| x.name.as_str()).unwrap_or("?"))
+                        }
                         Action::UseProfile { profile, .. } => {
                             format!("using {}", self.st.profile(*profile).map(|p| p.name.as_str()).unwrap_or("?"))
                         }

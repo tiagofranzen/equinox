@@ -31,9 +31,9 @@ struct Agent {
     tray: TrayIcon,
     open: MenuItem,
     enabled: CheckMenuItem,
-    profiles: Submenu,
-    profile_items: Vec<(MenuId, u64, CheckMenuItem)>,
-    profile_sig: Vec<(u64, String)>,
+    setups: Submenu,
+    setup_items: Vec<(MenuId, u64, CheckMenuItem)>,
+    setup_sig: Vec<(u64, String)>,
     startup: CheckMenuItem,
     quit: MenuItem,
     hotkeys: bool,
@@ -118,13 +118,13 @@ impl Agent {
         let menu = Menu::new();
         let open = MenuItem::new("Open equinox", true, None);
         let enabled = CheckMenuItem::new("Equalizer on", true, !st.bypass, None);
-        let profiles = Submenu::new("Profile", true);
+        let setups = Submenu::new("Setup", true);
         let startup = CheckMenuItem::new("Start with Windows", true, sys::autostart_enabled(), None);
         let quit = MenuItem::new("Quit tray (EQ stays applied)", true, None);
         menu.append(&open)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&enabled)?;
-        menu.append(&profiles)?;
+        menu.append(&setups)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&startup)?;
         menu.append(&quit)?;
@@ -140,9 +140,9 @@ impl Agent {
             tray,
             open,
             enabled,
-            profiles,
-            profile_items: Vec::new(),
-            profile_sig: Vec::new(),
+            setups,
+            setup_items: Vec::new(),
+            setup_sig: Vec::new(),
             startup,
             quit,
             hotkeys: false,
@@ -209,15 +209,16 @@ impl Agent {
         let (eff, active) = engine::effective(&self.st, &ctx);
         let t = self.target();
         let ch = eff.chain(&t);
-        let pname = ch
-            .profile
-            .and_then(|id| eff.profile(id))
-            .map(|p| p.name.clone())
+        let label = eff
+            .active_setup_for(&t)
+            .and_then(|id| eff.setup(id))
+            .map(|x| x.name.clone())
+            .or_else(|| ch.profile.and_then(|id| eff.profile(id)).map(|p| p.name.clone()))
             .unwrap_or_else(|| "Flat".into());
         let mut tip = if eff.bypass {
             "equinox: bypassed".to_string()
         } else {
-            format!("equinox: {pname}")
+            format!("equinox: {label}")
         };
         if let Some(c) = &ch.correction {
             tip += &format!(" + {}", c.name);
@@ -233,21 +234,21 @@ impl Agent {
         self.enabled.set_checked(!self.st.bypass);
         self.startup.set_checked(sys::autostart_enabled());
 
-        // Output profiles only: the tray and hotkeys act on what's playing.
-        let sig: Vec<(u64, String)> = self.st.profiles_for(false).map(|p| (p.id, p.name.clone())).collect();
-        if sig != self.profile_sig {
-            for (_, _, item) in self.profile_items.drain(..) {
-                let _ = self.profiles.remove(&item);
+        // Output setups only: the tray and hotkeys act on what's playing.
+        let sig: Vec<(u64, String)> = self.st.setups.iter().filter(|x| !x.mic).map(|x| (x.id, x.name.clone())).collect();
+        if sig != self.setup_sig {
+            for (_, _, item) in self.setup_items.drain(..) {
+                let _ = self.setups.remove(&item);
             }
             for (id, name) in &sig {
                 let item = CheckMenuItem::new(name, true, false, None);
-                let _ = self.profiles.append(&item);
-                self.profile_items.push((item.id().clone(), *id, item));
+                let _ = self.setups.append(&item);
+                self.setup_items.push((item.id().clone(), *id, item));
             }
-            self.profile_sig = sig;
+            self.setup_sig = sig;
         }
-        let current = self.st.chain(&self.target()).profile;
-        for (_, id, item) in &self.profile_items {
+        let current = self.st.active_setup_for(&t);
+        for (_, id, item) in &self.setup_items {
             item.set_checked(Some(*id) == current);
         }
 
@@ -272,9 +273,9 @@ impl Agent {
             self.sync_ui();
         } else if id == *self.quit.id() {
             return false;
-        } else if let Some((_, pid, _)) = self.profile_items.iter().find(|(mid, _, _)| *mid == id) {
-            let (pid, t) = (*pid, self.target());
-            self.st.chain_mut(&t).profile = Some(pid);
+        } else if let Some((_, sid, _)) = self.setup_items.iter().find(|(mid, _, _)| *mid == id) {
+            let (sid, t) = (*sid, self.target());
+            self.st.apply_setup(&t, sid);
             self.st.bypass = false;
             self.save_apply();
         }
@@ -284,19 +285,20 @@ impl Agent {
     fn hotkey(&mut self, id: i32) {
         match id {
             HK_TOGGLE => self.st.bypass = !self.st.bypass,
-            HK_NEXT | HK_PREV if self.st.profiles_for(false).next().is_some() => {
+            HK_NEXT | HK_PREV => {
                 let t = self.target();
-                let ids: Vec<u64> = self.st.profiles_for(false).map(|p| p.id).collect();
+                let ids: Vec<u64> = self.st.setups.iter().filter(|x| !x.mic).map(|x| x.id).collect();
+                if ids.is_empty() {
+                    return;
+                }
                 let n = ids.len();
                 let cur = self
                     .st
-                    .chain(&t)
-                    .profile
-                    .and_then(|pid| ids.iter().position(|&p| p == pid))
+                    .active_setup_for(&t)
+                    .and_then(|sid| ids.iter().position(|&s| s == sid))
                     .unwrap_or(0);
                 let next = if id == HK_NEXT { (cur + 1) % n } else { (cur + n - 1) % n };
-                let pid = ids[next];
-                self.st.chain_mut(&t).profile = Some(pid);
+                self.st.apply_setup(&t, ids[next]);
                 self.st.bypass = false;
             }
             _ => return,
