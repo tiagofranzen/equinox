@@ -34,19 +34,22 @@ enum Banner {
 impl App {
     pub fn eq_page(&mut self, ui: &mut Ui) {
         let mic = self.page == super::Page::Mic;
-        if mic && !self.target.is_mic() {
-            return self.no_microphones(ui);
-        }
         // Keep the selected target meaningful for the current mode.
         if !mic && self.st.mode == Mode::Global {
             self.target = Target::Global;
         }
         if mic {
             self.mic_row(ui);
+            if !self.target.is_mic() {
+                return self.no_microphones(ui);
+            }
+            if self.st.input_auto {
+                self.current_device_row(ui);
+            }
         } else {
             self.target_row(ui);
             if self.st.mode == Mode::Auto {
-                self.current_output_row(ui);
+                self.current_device_row(ui);
             }
         }
         ui.add_space(8.0);
@@ -147,75 +150,115 @@ impl App {
     fn no_microphones(&mut self, ui: &mut Ui) {
         ui.add_space(60.0);
         ui.vertical_centered(|ui| {
-            heading(ui, "No microphone found");
+            heading(
+                ui,
+                if self.st.input_auto {
+                    "Waiting for a Windows input device"
+                } else {
+                    "No microphone found"
+                },
+            );
             ui.add_space(6.0);
-            ui.label(RichText::new("Plug one in, or turn it on in Windows Sound settings, and it will show up here.").color(DIM));
+            let message = if self.st.input_auto {
+                "Connect a microphone or choose a default input in Windows Sound. Your assignments are saved."
+            } else {
+                "Plug one in, or turn it on in Windows Sound settings, and it will show up here."
+            };
+            ui.label(RichText::new(message).color(DIM));
         });
     }
 
     /// Microphone chips on the left, "Hear yourself" on the right.
     fn mic_row(&mut self, ui: &mut Ui) {
-        let Target::Mic(sel) = self.target.clone() else { return };
         ui.horizontal(|ui| {
+            if segmented(ui, &mut self.st.input_auto, &[(false, "Manual"), (true, "Auto")], self.accent) {
+                equinox::devices::link_new_inputs(&mut self.st, &self.mics);
+                self.monitor = None;
+                self.clear_eq_selection();
+                self.sync_target();
+            }
+            if self.st.input_auto
+                && ghost(ui, "Assign setups…")
+                    .on_hover_text("Choose the setup for each Windows input device")
+                    .clicked()
+            {
+                self.assignments_open = true;
+            }
+            let Target::Mic(sel) = self.target.clone() else { return };
             let listening = self.monitor.is_some();
-            let button_w = if listening { 300.0 } else { 170.0 };
-            let chips_w = (ui.available_width() - button_w - 12.0).max(120.0);
-            egui::ScrollArea::horizontal()
-                .id_salt("mics")
-                .max_width(chips_w)
-                .auto_shrink([false, true])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        // Plugged-in microphones, plus set-up ones and the one being shown.
-                        let shown: Vec<_> = self
-                            .mics
-                            .iter()
-                            .filter(|d| d.active || d.id == sel || self.st.mic(&d.id).is_some_and(|m| m.chain != equinox::model::Chain::FLAT))
-                            .cloned()
-                            .collect();
-                        for d in &shown {
-                            let shaped = self.st.mic(&d.id).is_some_and(|m| m.chain != equinox::model::Chain::FLAT);
-                            let dot = if !d.apo {
-                                WARN
-                            } else if shaped {
-                                self.accent
-                            } else {
-                                DIM
-                            };
-                            let label = format!("{}{}", if d.default { "▸ " } else { "" }, d.short());
-                            let mut tip = d.label();
-                            if d.default {
-                                tip += "\nDefault microphone";
-                            }
-                            tip += if shaped { "\nHas its own EQ" } else { "\nNo EQ yet" };
-                            if !d.apo {
-                                tip += "\nEqualizer APO not installed on this microphone";
-                            }
-                            if !d.active {
-                                tip += "\nUnplugged";
-                            }
-                            if chip(ui, d.id == sel, self.accent, &label, Some(dot)).on_hover_text(tip).clicked() {
-                                self.mic_sel = Some(d.id.clone());
-                                self.sel_band = None;
-                            }
+            let meter = listening && ui.available_width() > 425.0;
+            if !self.st.input_auto {
+                let button_w = if meter { 300.0 } else { 170.0 };
+                let chips_w = (ui.available_width() - button_w - 12.0).max(90.0);
+                self.mic_choices(ui, &sel, chips_w);
+            }
+            self.monitor_controls(ui, &sel, listening, meter);
+        });
+        if let Some(e) = self.monitor.as_ref().and_then(|m| m.error()) {
+            ui.label(RichText::new(e).size(11.5).color(BAD));
+        }
+    }
+
+    fn mic_choices(&mut self, ui: &mut Ui, sel: &str, chips_w: f32) {
+        egui::ScrollArea::horizontal()
+            .id_salt("mics")
+            .max_width(chips_w)
+            .auto_shrink([false, true])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Plugged-in microphones, plus set-up ones and the one being shown.
+                    let shown: Vec<_> = self
+                        .mics
+                        .iter()
+                        .filter(|d| d.active || d.id == sel || self.st.mic(&d.id).is_some_and(|m| m.chain != equinox::model::Chain::FLAT))
+                        .cloned()
+                        .collect();
+                    for d in &shown {
+                        let shaped = self.st.mic(&d.id).is_some_and(|m| m.chain != equinox::model::Chain::FLAT);
+                        let dot = if !d.apo {
+                            WARN
+                        } else if shaped {
+                            self.accent
+                        } else {
+                            DIM
+                        };
+                        let label = format!("{}{}", if d.default { "▸ " } else { "" }, d.short());
+                        let mut tip = d.label();
+                        if d.default {
+                            tip += "\nDefault microphone";
                         }
-                        let others: Vec<_> = self.mics.iter().filter(|d| !shown.iter().any(|s| s.id == d.id)).cloned().collect();
-                        if !others.is_empty() {
-                            egui::ComboBox::from_id_salt("more-mics")
-                                .selected_text(RichText::new(format!("+{} unplugged", others.len())).color(DIM))
-                                .width(130.0)
-                                .show_ui(ui, |ui| {
-                                    for d in others {
-                                        if ui.selectable_label(false, d.label()).clicked() {
-                                            self.mic_sel = Some(d.id.clone());
-                                        }
+                        tip += if shaped { "\nHas its own EQ" } else { "\nNo EQ yet" };
+                        if !d.apo {
+                            tip += "\nEqualizer APO not installed on this microphone";
+                        }
+                        if !d.active {
+                            tip += "\nUnplugged";
+                        }
+                        if chip(ui, d.id == sel, self.accent, &label, Some(dot)).on_hover_text(tip).clicked() {
+                            self.mic_sel = Some(d.id.clone());
+                            self.sel_band = None;
+                        }
+                    }
+                    let others: Vec<_> = self.mics.iter().filter(|d| !shown.iter().any(|s| s.id == d.id)).cloned().collect();
+                    if !others.is_empty() {
+                        egui::ComboBox::from_id_salt("more-mics")
+                            .selected_text(RichText::new(format!("+{} unplugged", others.len())).color(DIM))
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                for d in others {
+                                    if ui.selectable_label(false, d.label()).clicked() {
+                                        self.mic_sel = Some(d.id.clone());
                                     }
-                                });
-                        }
-                    });
+                                }
+                            });
+                    }
                 });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            });
+    }
+
+    fn monitor_controls(&mut self, ui: &mut Ui, sel: &str, listening: bool, meter: bool) {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = if listening { "■  Stop listening" } else { "🎧  Hear yourself" };
                 let text = RichText::new(label).size(13.0).family(semibold());
                 let button = if listening {
@@ -230,10 +273,10 @@ impl App {
                     self.monitor = if listening {
                         None
                     } else {
-                        Some(Monitor::start(&sel, self.st.settings.monitor_volume))
+                        Some(Monitor::start(sel, self.st.settings.monitor_volume))
                     };
                 }
-                if let Some(m) = &self.monitor {
+                if meter && let Some(m) = &self.monitor {
                     // Level meter: green, amber close to full scale.
                     let (r, _) = ui.allocate_exact_size(vec2(110.0, 6.0), Sense::hover());
                     ui.painter().rect_filled(r, 3.0, Color32::from_rgb(24, 24, 27));
@@ -246,10 +289,6 @@ impl App {
                     }
                 }
             });
-        });
-        if let Some(e) = self.monitor.as_ref().and_then(|m| m.error()) {
-            ui.label(RichText::new(e).size(11.5).color(BAD));
-        }
     }
 
     fn target_row(&mut self, ui: &mut Ui) {
@@ -634,7 +673,8 @@ impl App {
                     );
                     match banner(ui, VIOLET, &msg, &["Apply", "Not now"]) {
                         Some(0) => {
-                            self.st.mic_mut(&dev, &name).chain.correction = Some(m.correction());
+                            self.st.mic_mut(&dev, &name);
+                            self.st.chain_mut(&Target::Mic(dev)).correction = Some(m.correction());
                             self.st.mic_bypass = false;
                             self.notify(format!("{} correction applied", m.name), false);
                         }
@@ -1324,7 +1364,8 @@ impl App {
             }
             if let Some(m) = pick {
                 let name = self.target_name(&self.target);
-                self.st.mic_mut(&mic_id, &name).chain.correction = Some(m.correction());
+                self.st.mic_mut(&mic_id, &name);
+                self.st.chain_mut(&self.target).correction = Some(m.correction());
                 self.st.mic_bypass = false;
                 self.mlib.open = false;
                 self.notify(format!("{} correction applied", m.name), false);

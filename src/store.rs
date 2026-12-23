@@ -172,6 +172,7 @@ fn merge(base: &State, local: &State, disk: &State) -> io::Result<State> {
     field!(mic_bypass);
     field!(settings);
     field!(mode);
+    field!(input_auto);
     field!(rules);
     field!(active_setup);
     field!(global);
@@ -182,6 +183,9 @@ fn merge(base: &State, local: &State, disk: &State) -> io::Result<State> {
     }
     field!(next_id);
     next.auto_outputs = rows(&base.auto_outputs, &local.auto_outputs, &disk.auto_outputs, |a, b| {
+        a.id.eq_ignore_ascii_case(&b.id)
+    })?;
+    next.auto_inputs = rows(&base.auto_inputs, &local.auto_inputs, &disk.auto_inputs, |a, b| {
         a.id.eq_ignore_ascii_case(&b.id)
     })?;
     next.devices = rows(&base.devices, &local.devices, &disk.devices, |a, b| a.id == b.id)?;
@@ -246,6 +250,28 @@ mod tests {
 
         let mut disk = base.clone();
         disk.setups.iter_mut().find(|s| s.id == id).unwrap().chain.balance = 2.0;
+        assert!(merge(&base, &local, &disk).is_err());
+    }
+
+    #[test]
+    fn concurrent_input_and_output_assignments_merge_without_losing_either() {
+        use crate::model::{Mode, Target};
+        let mut base = State::default();
+        let music = base.add_setup(&Target::Global, "Music");
+        let voice = base.add_setup(&Target::Mic("studio".into()), "Voice");
+        base.sync_setups();
+        let mut local = base.clone();
+        let mut disk = base.clone();
+        local.input_auto = true;
+        local.assign(&Target::Mic("mic".into()), "Mic", Some(voice));
+        disk.mode = Mode::Auto;
+        disk.assign_output("out", "Headphones", Some(music));
+        for next in [merge(&base, &local, &disk).unwrap(), merge(&base, &disk, &local).unwrap()] {
+            assert!(next.input_auto && next.mode == Mode::Auto);
+            assert_eq!(next.auto_input("mic").unwrap().setup, Some(voice));
+            assert_eq!(next.auto_output("out").unwrap().setup, Some(music));
+        }
+        disk.delete_setup(voice);
         assert!(merge(&base, &local, &disk).is_err());
     }
 

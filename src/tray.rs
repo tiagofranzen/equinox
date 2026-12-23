@@ -32,6 +32,7 @@ struct Agent {
     active_rules: Vec<u64>,
     retry_apply: bool,
     devices: Vec<AudioDevice>,
+    mics: Vec<AudioDevice>,
     tray: TrayIcon,
     open: MenuItem,
     enabled: CheckMenuItem,
@@ -41,7 +42,7 @@ struct Agent {
     startup: CheckMenuItem,
     quit: MenuItem,
     hotkeys: bool,
-    last_bypass: Option<bool>,
+    last_tint: [u8; 3],
     ticks: u32,
     /// Microphones whose Windows enhancement was already switched once this
     /// run, so a setting that won't stick isn't fought over.
@@ -107,8 +108,11 @@ pub fn run() {
     }
 }
 
-fn icon(bypassed: bool) -> Icon {
-    let tint = if bypassed { [90, 90, 96] } else { [125, 249, 255] };
+fn icon_tint(state: &State) -> [u8; 3] {
+    if state.bypass { [90, 90, 96] } else { state.settings.accent }
+}
+
+fn icon(tint: [u8; 3]) -> Icon {
     Icon::from_rgba(equinox::icon::icon_rgba_tinted(32, tint), 32, 32).expect("icon")
 }
 
@@ -130,7 +134,7 @@ impl Agent {
         menu.append(&startup)?;
         menu.append(&quit)?;
         let tray = TrayIconBuilder::new()
-            .with_icon(icon(st.bypass))
+            .with_icon(icon(icon_tint(&st)))
             .with_tooltip("equinox")
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
@@ -141,6 +145,7 @@ impl Agent {
             active_rules: Vec::new(),
             retry_apply: true,
             devices: devices::list(),
+            mics: if st.input_auto { devices::list_capture() } else { vec![] },
             tray,
             open,
             enabled,
@@ -150,7 +155,7 @@ impl Agent {
             startup,
             quit,
             hotkeys: false,
-            last_bypass: None,
+            last_tint: icon_tint(&st),
             ticks: 0,
             repaired: Default::default(),
             st,
@@ -176,12 +181,12 @@ impl Agent {
     }
 
     fn refresh(&mut self, changed: bool) {
-        if changed
-            && devices::link_new_outputs(&mut self.st, &self.devices)
+        if (changed || self.retry_apply)
+            && (devices::link_new_outputs(&mut self.st, &self.devices) | devices::link_new_inputs(&mut self.st, &self.mics))
             && let Err(e) = self.store.save(&mut self.st)
         {
             self.st = self.store.saved().clone();
-            let _ = self.tray.set_tooltip(Some(format!("Unable to remember output · {e}")));
+            let _ = self.tray.set_tooltip(Some(format!("Unable to remember device · {e}")));
             self.retry_apply = true;
             return;
         }
@@ -219,7 +224,9 @@ impl Agent {
             return false;
         }
         let devices = devices::list();
-        let changed = changed || devices != self.devices;
+        let mics = if self.st.input_auto { devices::list_capture() } else { vec![] };
+        let changed = changed || devices != self.devices || mics != self.mics;
+        self.mics = mics;
         self.devices = devices;
         self.refresh(changed);
         self.ticks = self.ticks.wrapping_add(1);
@@ -233,7 +240,14 @@ impl Agent {
     /// for a newly plugged one), which silently replaces the EQ. Switch any
     /// EQ'd microphone back to its own effects.
     fn repair_microphones(&mut self) {
-        for d in devices::list_capture() {
+        let fresh;
+        let mics = if self.st.input_auto {
+            &self.mics
+        } else {
+            fresh = devices::list_capture();
+            &fresh
+        };
+        for d in mics {
             if d.active && d.apo && equinox::enhance::overridden(&d.id, true) && self.repaired.insert(d.id.clone()) {
                 let _ = equinox::enhance::fix(&d.id, true);
             }
@@ -265,10 +279,23 @@ impl Agent {
         if !self.active_rules.is_empty() {
             tip += " ⚡";
         }
+        if self.st.input_auto {
+            tip += "\nInput · Auto · ";
+            if let Some(d) = devices::current_input(&self.mics) {
+                tip += &d.short();
+                if eff.mic_bypass {
+                    tip += " · Bypassed";
+                } else if let Some(s) = eff.active_setup_for(&Target::Mic(d.id.clone())).and_then(|id| eff.setup(id)) {
+                    tip += &format!(" · {}", s.name);
+                }
+            } else {
+                tip += "Waiting for a microphone";
+            }
+        }
         let _ = self.tray.set_tooltip(Some(tip));
-        if self.last_bypass != Some(eff.bypass) {
-            let _ = self.tray.set_icon(Some(icon(eff.bypass)));
-            self.last_bypass = Some(eff.bypass);
+        let tint = icon_tint(eff);
+        if self.last_tint != tint && self.tray.set_icon(Some(icon(tint))).is_ok() {
+            self.last_tint = tint;
         }
         self.enabled.set_checked(!eff.bypass);
         let forced = engine::bypass_override(&self.st, &self.active_rules).is_some();

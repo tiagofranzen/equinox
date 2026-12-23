@@ -322,7 +322,7 @@ pub fn sync_name(state: &crate::model::State) {
             .mics
             .iter()
             .find(|m| crate::enhance::equinox_selected(&m.id, true))
-            .and_then(|m| eq_name(state, &m.chain))
+            .and_then(|m| eq_name(state, state.chain(&crate::model::Target::Mic(m.id.clone()))))
     };
     let _ = set_name(&display_name(eq.as_deref()));
 }

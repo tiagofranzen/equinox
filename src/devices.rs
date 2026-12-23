@@ -112,6 +112,10 @@ pub fn current_output(devices: &[AudioDevice]) -> Option<&AudioDevice> {
     devices.iter().find(|d| d.default && d.active && !d.capture)
 }
 
+pub fn current_input(devices: &[AudioDevice]) -> Option<&AudioDevice> {
+    devices.iter().find(|d| d.default && d.active && d.capture)
+}
+
 pub fn output_target(mode: Mode, devices: &[AudioDevice]) -> Target {
     match (mode, current_output(devices)) {
         (Mode::PerDevice | Mode::Auto, Some(d)) => Target::Device(d.id.clone()),
@@ -123,13 +127,18 @@ pub fn output_target(mode: Mode, devices: &[AudioDevice]) -> Target {
 /// Match a complete, distinctive model suffix, e.g. ATH-M50xSTS-WL, never
 /// a generic "Speakers", a partial number, or two competing setups.
 pub fn suggested_setup(st: &State, d: &AudioDevice) -> Option<u64> {
-    if d.capture {
-        return None;
-    }
-    if let Some(id) = st.device(&d.id).filter(|dev| !dev.follow_global).and_then(|dev| dev.active_setup)
-        && st.setup(id).is_some_and(|s| !s.mic)
+    let manual = if d.capture {
+        st.mic(&d.id)
+    } else {
+        st.device(&d.id).filter(|dev| !dev.follow_global)
+    };
+    if let Some(id) = manual.and_then(|dev| dev.active_setup)
+        && st.setup(id).is_some_and(|s| s.mic == d.capture)
     {
         return Some(id);
+    }
+    if d.capture && manual.is_some_and(|m| m.chain != crate::model::Chain::FLAT) {
+        return None;
     }
     let normalize = |s: &str| {
         s.to_lowercase()
@@ -139,7 +148,7 @@ pub fn suggested_setup(st: &State, d: &AudioDevice) -> Option<u64> {
             .join(" ")
     };
     let names = [normalize(&d.interface), normalize(&d.name)];
-    let mut candidates = st.setups.iter().filter(|s| !s.mic).filter(|s| {
+    let mut candidates = st.setups.iter().filter(|s| s.mic == d.capture).filter(|s| {
         let setup = normalize(&s.name);
         names.iter().any(|name| {
             let distinctive = name.chars().filter(|c| c.is_alphanumeric()).count() >= 5
@@ -159,11 +168,26 @@ pub fn link_new_outputs(st: &mut State, devices: &[AudioDevice]) -> bool {
         return false;
     }
     let mut changed = false;
-    for d in devices {
+    for d in devices.iter().filter(|d| !d.capture) {
         if st.auto_output(&d.id).is_none()
             && let Some(sid) = suggested_setup(st, d)
         {
             changed |= st.assign_output(&d.id, &d.label(), Some(sid));
+        }
+    }
+    changed
+}
+
+pub fn link_new_inputs(st: &mut State, devices: &[AudioDevice]) -> bool {
+    if !st.input_auto {
+        return false;
+    }
+    let mut changed = false;
+    for d in devices.iter().filter(|d| d.capture && d.active) {
+        if st.auto_input(&d.id).is_none()
+            && let Some(sid) = suggested_setup(st, d)
+        {
+            changed |= st.assign(&Target::Mic(d.id.clone()), &d.label(), Some(sid));
         }
     }
     changed

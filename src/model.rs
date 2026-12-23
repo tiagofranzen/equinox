@@ -297,7 +297,7 @@ pub enum Mode {
 
 /// An explicit Flat choice is remembered too, so reconnecting never guesses again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutoOutput {
+pub struct AutoAssignment {
     pub id: String,
     pub name: String,
     pub setup: Option<u64>,
@@ -420,7 +420,12 @@ pub struct State {
     #[serde(default)]
     pub mode: Mode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub auto_outputs: Vec<AutoOutput>,
+    pub auto_outputs: Vec<AutoAssignment>,
+    /// Capture follows Windows independently of the playback mode.
+    #[serde(default)]
+    pub input_auto: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_inputs: Vec<AutoAssignment>,
     #[serde(default)]
     pub bypass: bool,
     #[serde(default)]
@@ -461,6 +466,8 @@ impl Default for State {
         let mut s = State {
             mode: Mode::Global,
             auto_outputs: vec![],
+            input_auto: false,
+            auto_inputs: vec![],
             bypass: false,
             global: Chain::default(),
             devices: Vec::new(),
@@ -581,8 +588,20 @@ impl State {
         name
     }
 
-    pub fn auto_output(&self, id: &str) -> Option<&AutoOutput> {
+    pub fn auto_output(&self, id: &str) -> Option<&AutoAssignment> {
         self.auto_outputs.iter().find(|d| d.id.eq_ignore_ascii_case(id))
+    }
+
+    pub fn auto_input(&self, id: &str) -> Option<&AutoAssignment> {
+        self.auto_inputs.iter().find(|d| d.id.eq_ignore_ascii_case(id))
+    }
+
+    pub fn is_auto(&self, target: &Target) -> bool {
+        match target {
+            Target::Device(_) => self.mode == Mode::Auto,
+            Target::Mic(_) => self.input_auto,
+            Target::Global => false,
+        }
     }
 
     pub fn auto_setup(&self, id: &str) -> Option<&Setup> {
@@ -591,59 +610,86 @@ impl State {
 
     /// Keep a link, never a snapshot. Renames and later edits follow the setup ID.
     pub fn assign_output(&mut self, id: &str, name: &str, setup: Option<u64>) -> bool {
-        if id.is_empty() || setup.is_some_and(|sid| self.setup(sid).is_none_or(|s| s.mic)) {
+        self.assign(&Target::Device(id.into()), name, setup)
+    }
+
+    pub fn assign(&mut self, target: &Target, name: &str, setup: Option<u64>) -> bool {
+        let mic = target.is_mic();
+        let (Target::Device(id) | Target::Mic(id)) = target else {
+            return false;
+        };
+        if id.is_empty() || setup.is_some_and(|sid| self.setup(sid).is_none_or(|s| s.mic != mic)) {
             return false;
         }
-        if let Some(link) = self.auto_outputs.iter_mut().find(|d| d.id.eq_ignore_ascii_case(id)) {
+        if mic {
+            // Capture sections are rendered for each known microphone.
+            let label = self.mic_mut(id, name).name.clone();
+            Self::remember_assignment(&mut self.auto_inputs, id, &label, setup);
+        } else {
+            Self::remember_assignment(&mut self.auto_outputs, id, name, setup);
+        }
+        true
+    }
+
+    fn remember_assignment(links: &mut Vec<AutoAssignment>, id: &str, name: &str, setup: Option<u64>) {
+        if let Some(link) = links.iter_mut().find(|d| d.id.eq_ignore_ascii_case(id)) {
             link.setup = setup;
             if !name.is_empty() {
                 link.name = name.into();
             }
         } else {
-            self.auto_outputs.push(AutoOutput {
+            links.push(AutoAssignment {
                 id: id.to_ascii_lowercase(),
                 name: name.into(),
                 setup,
             });
         }
-        true
     }
 
-    // Global and manual per-device editors keep a writable chain for their
+    // Global and manual input and output editors keep a writable chain for their
     // active setup. Auto must edit that same chain, or the next sync would
-    // replace its changes. Several outputs may intentionally share a setup.
-    fn auto_chain(&self, id: &str) -> &Chain {
-        let Some(s) = self.auto_setup(id) else {
+    // replace its changes. Several endpoints may intentionally share a setup.
+    fn auto_chain(&self, target: &Target) -> &Chain {
+        let Some(s) = self.active_setup_for(target).and_then(|id| self.setup(id)) else {
             return &Chain::FLAT;
         };
-        if self.active_setup == Some(s.id) {
+        if !s.mic && self.active_setup == Some(s.id) {
             return &self.global;
         }
-        self.devices
+        let entries = if s.mic { &self.mics } else { &self.devices };
+        entries
             .iter()
-            .find(|d| !d.follow_global && d.active_setup == Some(s.id))
+            .find(|d| (s.mic || !d.follow_global) && d.active_setup == Some(s.id))
             .map_or(&s.chain, |d| &d.chain)
     }
 
-    fn auto_chain_mut(&mut self, id: &str) -> &mut Chain {
-        let sid = if let Some(s) = self.auto_setup(id) {
-            s.id
+    fn auto_chain_mut(&mut self, target: &Target) -> &mut Chain {
+        let mic = target.is_mic();
+        let sid = if let Some(sid) = self.active_setup_for(target) {
+            sid
         } else {
-            // The first deliberate edit of an unassigned output starts from flat.
-            let name = self
-                .auto_output(id)
-                .map(|d| d.name.clone())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "New output".into());
-            self.add_setup(&Target::Device(id.into()), &name)
+            // The first deliberate edit of an unassigned endpoint starts from flat.
+            let name = match target {
+                Target::Mic(id) => self.mic(id).map(|d| &d.name),
+                Target::Device(id) => self.auto_output(id).map(|d| &d.name),
+                Target::Global => unreachable!(),
+            }
+            .filter(|n| !n.is_empty())
+            .cloned()
+            .unwrap_or_else(|| if mic { "New microphone" } else { "New output" }.into());
+            self.add_setup(target, &name)
         };
-        if self.active_setup == Some(sid) {
+        if !mic && self.active_setup == Some(sid) {
             return &mut self.global;
         }
-        if let Some(d) = self.devices.iter_mut().find(|d| !d.follow_global && d.active_setup == Some(sid)) {
+        let entries = if mic { &mut self.mics } else { &mut self.devices };
+        if let Some(d) = entries
+            .iter_mut()
+            .find(|d| (mic || !d.follow_global) && d.active_setup == Some(sid))
+        {
             return &mut d.chain;
         }
-        &mut self.setups.iter_mut().find(|s| s.id == sid).expect("existing output setup").chain
+        &mut self.setups.iter_mut().find(|s| s.id == sid).expect("existing setup").chain
     }
 
     pub fn owner(&self, target: &Target) -> Target {
@@ -653,7 +699,14 @@ impl State {
     /// The setup `target` (the global output chain, an owned output device, or a microphone) follows.
     pub fn active_setup_for(&self, target: &Target) -> Option<u64> {
         match target {
-            Target::Mic(id) => self.mic(id).and_then(|d| d.active_setup),
+            Target::Mic(id) => {
+                if self.input_auto
+                    && let Some(link) = self.auto_input(id)
+                {
+                    return link.setup;
+                }
+                self.mic(id).and_then(|d| d.active_setup)
+            }
             Target::Device(id) if self.mode == Mode::Auto => self.auto_setup(id).map(|s| s.id),
             Target::Device(id) if self.owns_chain(target) => self.device(id).and_then(|d| d.active_setup),
             _ => self.active_setup,
@@ -661,10 +714,8 @@ impl State {
     }
 
     pub fn set_active_setup(&mut self, target: &Target, id: Option<u64>) {
-        if self.mode == Mode::Auto
-            && let Target::Device(device) = target
-        {
-            self.assign_output(device, "", id);
+        if self.is_auto(target) {
+            self.assign(target, "", id);
             return;
         }
         let target = &self.owner(target);
@@ -756,7 +807,7 @@ impl State {
     }
 
     pub fn remove_setup(&mut self, target: &Target, id: u64) {
-        if (self.mode != Mode::Auto || target.is_mic())
+        if !self.is_auto(target)
             && self.active_setup_for(target) == Some(id)
             && let Some(next) = self.setups.iter().find(|x| x.mic == target.is_mic() && x.id != id).map(|x| x.id)
         {
@@ -857,10 +908,8 @@ impl State {
 
     /// Switch `target` to a saved setup.
     pub fn apply_setup(&mut self, target: &Target, id: u64) {
-        if self.mode == Mode::Auto
-            && let Target::Device(device) = target
-        {
-            self.assign_output(device, "", Some(id));
+        if self.is_auto(target) {
+            self.assign(target, "", Some(id));
             return;
         }
         if let Some(x) = self.setups.iter().find(|x| x.id == id && x.mic == target.is_mic()) {
@@ -872,7 +921,7 @@ impl State {
 
     pub fn delete_setup(&mut self, id: u64) {
         self.setups.retain(|x| x.id != id);
-        for link in &mut self.auto_outputs {
+        for link in self.auto_outputs.iter_mut().chain(&mut self.auto_inputs) {
             if link.setup == Some(id) {
                 link.setup = None;
             }
@@ -943,35 +992,29 @@ impl State {
     /// themselves) and drop private profiles nothing uses any more. Never
     /// creates setups automatically — setups are only created explicitly by the user.
     pub fn sync_setups(&mut self) {
+        self.sync_manual_chains();
         self.adopt_owned_setups();
-        self.sync_target(&Target::Global);
-        // Sync manual ownership even while a different mode is visible.
-        for d in self.devices.iter().filter(|d| !d.follow_global) {
-            if let Some(id) = d.active_setup
-                && let Some(s) = self.setups.iter_mut().find(|s| s.id == id && !s.mic)
-                && s.chain != d.chain
-            {
-                s.chain = d.chain.clone();
-            }
-        }
-        let mics: Vec<Target> = self.mics.iter().map(|m| Target::Mic(m.id.clone())).collect();
-        for t in &mics {
-            self.sync_target(t);
-        }
         self.gc_private();
     }
 
-    fn sync_target(&mut self, t: &Target) {
-        let mic = t.is_mic();
-        let chain = self.chain(t).clone();
-        let active = self
-            .active_setup_for(t)
-            .filter(|id| self.setups.iter().any(|x| x.id == *id && x.mic == mic));
-        if let Some(id) = active
-            && let Some(x) = self.setups.iter_mut().find(|x| x.id == id)
-            && x.chain != chain
-        {
-            x.chain = chain;
+    // Only the original owners write back. Auto links may point at a different
+    // setup or share one setup between multiple devices.
+    fn sync_manual_chains(&mut self) {
+        let owners = std::iter::once((self.active_setup, &self.global, false))
+            .chain(
+                self.devices
+                    .iter()
+                    .filter(|d| !d.follow_global)
+                    .map(|d| (d.active_setup, &d.chain, false)),
+            )
+            .chain(self.mics.iter().map(|d| (d.active_setup, &d.chain, true)));
+        for (sid, chain, mic) in owners {
+            if let Some(id) = sid
+                && let Some(s) = self.setups.iter_mut().find(|s| s.id == id && s.mic == mic)
+                && s.chain != *chain
+            {
+                s.chain = chain.clone();
+            }
         }
     }
 
@@ -982,11 +1025,6 @@ impl State {
             return;
         }
         self.setups_owned = true;
-        let mut targets = vec![Target::Global];
-        targets.extend(self.mics.iter().map(|m| Target::Mic(m.id.clone())));
-        for t in &targets {
-            self.sync_target(t);
-        }
         for i in 0..self.setups.len() {
             let sid = self.setups[i].id;
             let Some(pid) = self.setups[i].chain.profile else { continue };
@@ -995,9 +1033,12 @@ impl State {
             }
             let Some(new) = self.fork_profile(pid) else { continue };
             self.setups[i].chain.profile = Some(new);
-            for t in &targets {
-                if self.active_setup_for(t) == Some(sid) {
-                    self.chain_mut(t).profile = Some(new);
+            if self.active_setup == Some(sid) {
+                self.global.profile = Some(new);
+            }
+            for d in self.devices.iter_mut().chain(&mut self.mics) {
+                if d.active_setup == Some(sid) {
+                    d.chain.profile = Some(new);
                 }
             }
         }
@@ -1105,8 +1146,10 @@ impl State {
     /// The chain actually used for a target (devices may follow global).
     pub fn chain(&self, target: &Target) -> &Chain {
         match target {
-            Target::Mic(id) => self.mic(id).map(|d| &d.chain).unwrap_or(&Chain::FLAT),
-            Target::Device(id) if self.mode == Mode::Auto => self.auto_chain(id),
+            // Unlinked inputs retain their existing per-mic EQ, including
+            // custom corrections that have never been saved as a setup.
+            Target::Mic(id) if !self.input_auto || self.auto_input(id).is_none() => self.mic(id).map(|d| &d.chain).unwrap_or(&Chain::FLAT),
+            _ if self.is_auto(target) => self.auto_chain(target),
             Target::Device(id) if self.mode == Mode::PerDevice => match self.device(id) {
                 Some(d) if !d.follow_global => &d.chain,
                 _ => &self.global,
@@ -1127,13 +1170,14 @@ impl State {
 
     /// Mutable chain for a target; device targets that follow global edit global.
     pub fn chain_mut(&mut self, target: &Target) -> &mut Chain {
-        if let Target::Mic(id) = target {
+        if let Target::Mic(id) = target
+            && (!self.input_auto
+                || (self.auto_input(id).is_none() && self.mic(id).is_some_and(|m| m.active_setup.is_some() || m.chain != Chain::FLAT)))
+        {
             return &mut self.mic_mut(id, "").chain;
         }
-        if let Target::Device(id) = target
-            && self.mode == Mode::Auto
-        {
-            return self.auto_chain_mut(id);
+        if self.is_auto(target) {
+            return self.auto_chain_mut(target);
         }
         if let Target::Device(id) = target
             && self.owns_chain(target)
@@ -1281,6 +1325,13 @@ impl State {
             .any(|d| d.setup.is_some_and(|id| self.setup(id).is_none_or(|s| s.mic)))
         {
             return Err("Auto assignment references a missing output setup".into());
+        }
+        if self
+            .auto_inputs
+            .iter()
+            .any(|d| self.mic(&d.id).is_none() || d.setup.is_some_and(|id| self.setup(id).is_none_or(|s| !s.mic)))
+        {
+            return Err("Auto assignment references a missing microphone or input setup".into());
         }
         if !self.profiles.iter().all(Profile::valid) {
             return Err("Invalid EQ frequency, gain, Q or tone value".into());

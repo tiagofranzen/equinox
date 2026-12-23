@@ -126,14 +126,19 @@ The status bar shows pending edits and save errors. Compatible edits from the tr
 
 Curves: the **accent** line is the combined response you hear, **violet** is the headphone correction, and **white** is your own sound on top of it. Grey behind them is the live spectrum of the current output.
 
+To change the graph, controls and tray icon color, open **Settings → Display → Accent**. The second swatch is **Grêmio blue** (`#0D80BF`).
+
 ### Auto, One sound and Per device
 
-Choose **Output EQ → Auto** to follow the default Windows playback device. The top row shows the detected output and its saved setup. Choose a setup in that row or in the sidebar to remember it for that Windows endpoint. **Assign setups…** lets you configure other outputs without switching to them.
+**Output EQ → Auto** follows the Windows default playback device. **Input EQ → Auto** follows the Windows default microphone. You can enable either one or both. The top row shows the current device and its saved setup. Pick a setup there or in the sidebar to remember it for that device. **Assign setups…** lets you configure other devices without switching to them.
+
+- Input and output have separate setup lists, even for the same headset. An input with custom EQ keeps it until you choose a setup. **Input EQ → Manual** restores your previous microphone selection and per-mic assignments. Editing a shared setup updates every endpoint that uses it.
+- When the default input changes, **Hear yourself** stops. Click it again to monitor the new input. If Windows has no default, Auto waits for one.
 
 - Auto reuses a saved per-device assignment or a unique model match. Unmatched outputs start flat. **Flat · no setup** clears an assignment and stops future guesses for that endpoint.
 - Windows identifies a USB headset or DAC. Several analog headphones plugged into one jack share a Windows endpoint. Pick the appropriate setup in the sidebar when swapping those headphones.
-- Equalizer APO must be enabled on each output. Each assigned endpoint receives its own EQ, even when apps play through different devices. The editor and tray follow the Windows default. Automation rules targeting **Windows output** temporarily override that endpoint.
-- Setup assignments survive reconnects and renames. Deleting a setup returns its assignments to flat. If you edit an unassigned output, Auto creates a new setup for it. To restore your previous manual configuration, switch back to one of these modes.
+- Equalizer APO must be enabled on each input or output you want to process. Each assigned endpoint receives its own EQ, even when apps play through different devices. The editor and tray follow the Windows default. Automation rules targeting **Windows output** temporarily override that endpoint.
+- Setup assignments survive reconnects and renames. Deleting a setup returns its assignments to flat. Editing a flat, unassigned device creates a new setup for it. To restore your previous manual configuration, switch back to one of these modes.
 
 - **One sound:** a single chain on every output.
 - **Per device:** each output can have its own chain (right-click a device chip → *Give it its own sound*). The rest follow **Default**. The ▸ marks the current Windows output; an amber dot means EQ isn't enabled on that device yet.
@@ -171,7 +176,11 @@ eqx status [--json]                      what's applied where (default command)
 eqx devices | profiles                   list outputs / profiles
 eqx use <profile> [-d <device>]          switch profile; -d gives that device its own chain
 eqx on | off | toggle                    EQ on / bypass
-eqx mode global | per-device | auto
+eqx mode global | per-device | auto       output mode
+eqx mode auto --mic default              follow the default Windows microphone
+eqx mode manual --mic default            restore manual input assignments
+eqx setup use Voice --mic default        remember Voice for the current input in Auto
+eqx setup unassign --mic default         keep this input flat in Auto
 eqx setup use Studio -d headphones        remember Studio for this output in Auto
 eqx setup unassign -d headphones          keep this output flat in Auto
 eqx setup list                           list output setups (add --mic default for inputs)

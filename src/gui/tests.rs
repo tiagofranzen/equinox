@@ -357,3 +357,98 @@ fn auto_follows_windows_and_keeps_assignments_in_reach() {
     assert!(labels.contains_key("Waiting for a Windows playback device"));
     assert_eq!(app.st, before);
 }
+
+fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+}
+
+#[test]
+fn input_auto_switches_live_and_returns_to_the_manual_microphone() {
+    let (ctx, mut app) = editor();
+    app.page = Page::Mic;
+    app.mics = (0..2)
+        .map(|i| AudioDevice {
+            id: format!("mic{i}"),
+            interface: format!("Headset {i}"),
+            name: "Microphone".into(),
+            form: devices::Form::Microphone,
+            capture: true,
+            default: i == 0,
+            ..app.devices[0].clone()
+        })
+        .collect();
+    let a = app.st.add_setup(&Target::Mic("mic0".into()), "Calls");
+    let b = app.st.add_setup(&Target::Mic("mic1".into()), "Studio");
+    app.mic_sel = Some("mic1".into());
+    app.sync_target();
+    let draw = |app: &mut App, events| render_sidebar(&ctx, app, 980.0, 680.0, 420.0, events);
+    let labels = draw(&mut app, vec![]);
+    let labels = draw(&mut app, click_at(labels["Auto"].center()));
+    assert!(app.st.input_auto);
+    assert_eq!(app.st.mode, Mode::Global);
+    assert_eq!(app.st.active_setup_for(&app.target), Some(a));
+    let assign = labels["Assign setups…"];
+    assert!(assign.left() > labels["Manual"].right() && assign.right() < labels["🎧  Hear yourself"].left());
+    let modal = draw(&mut app, click_at(assign.center()));
+    assert!(app.assignments_open);
+    assert!(modal.contains_key("Windows default") && modal.contains_key("Connected"));
+    app.assignments_open = false;
+    app.mics[0].default = false;
+    app.mics[1].default = true;
+    app.sel_band = Some(0);
+    app.sync_target();
+    assert!(app.sel_band.is_none());
+    assert_eq!(app.st.active_setup_for(&app.target), Some(b));
+    app.mics[1].default = false;
+    app.sync_target();
+    let waiting = draw(&mut app, vec![]);
+    assert!(waiting.contains_key("Waiting for a Windows input device"));
+    assert!(!waiting.contains_key("Bass"));
+    app.mics[0].default = true;
+    app.sync_target();
+    assert_eq!(app.st.active_setup_for(&app.target), Some(a));
+    let labels = draw(&mut app, vec![]);
+    draw(&mut app, click_at(labels["Manual"].center()));
+    assert!(!app.st.input_auto);
+    assert_eq!(app.st.active_setup_for(&app.target), Some(b));
+}
+
+#[test]
+fn gremio_blue_is_selectable_and_persists() {
+    let (ctx, mut app) = editor();
+    let blue = Color32::from_rgb(13, 128, 191);
+    let mut frame = |events| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(740.0, 126.0))),
+                ..Default::default()
+            },
+            |ui| app.accent_picker(ui),
+        );
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .find_map(|s| {
+                if let egui::Shape::Circle(c) = &s.shape
+                    && c.fill == blue
+                {
+                    Some(c.center)
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    };
+    let pos = frame(vec![]);
+    frame(click_at(pos));
+    assert_eq!(app.accent, blue);
+    let loaded: State = serde_json::from_slice(&serde_json::to_vec(&app.st).unwrap()).unwrap();
+    assert_eq!(loaded.settings.accent, [13, 128, 191]);
+}

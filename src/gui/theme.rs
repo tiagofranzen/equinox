@@ -21,14 +21,25 @@ pub const WARN: Color32 = Color32::from_rgb(255, 184, 77);
 pub const BAD: Color32 = Color32::from_rgb(255, 92, 92);
 pub const GOOD: Color32 = Color32::from_rgb(80, 230, 150);
 
-pub const ACCENTS: [[u8; 3]; 6] = [
-    [125, 249, 255],
-    [94, 240, 200],
-    [180, 140, 255],
-    [255, 120, 170],
-    [255, 196, 87],
-    [235, 235, 240],
+pub const GREMIO_BLUE: [u8; 3] = [13, 128, 191]; // #0D80BF
+pub const ACCENTS: [(&str, [u8; 3]); 7] = [
+    ("Cyan", [125, 249, 255]),
+    ("Grêmio blue", GREMIO_BLUE),
+    ("Mint", [94, 240, 200]),
+    ("Violet", [180, 140, 255]),
+    ("Pink", [255, 120, 170]),
+    ("Amber", [255, 196, 87]),
+    ("Pearl", [235, 235, 240]),
 ];
+
+/// Lift small blue labels on tinted panels. Keep fills and curves at the chosen RGB.
+pub fn accent_text(accent: Color32) -> Color32 {
+    if [accent.r(), accent.g(), accent.b()] == GREMIO_BLUE {
+        lerp_color(accent, WHITE, 0.25)
+    } else {
+        accent
+    }
+}
 
 /// Distinct, soft colours for band nodes.
 pub fn band_color(i: usize) -> Color32 {
@@ -96,7 +107,7 @@ pub fn style(ctx: &egui::Context, accent: Color32) {
     v.extreme_bg_color = Color32::from_rgb(10, 10, 11);
     v.faint_bg_color = Color32::from_rgb(9, 9, 10);
     v.override_text_color = Some(TEXT);
-    v.hyperlink_color = accent;
+    v.hyperlink_color = accent_text(accent);
     v.selection.bg_fill = accent.gamma_multiply(0.35);
     v.selection.stroke = Stroke::new(1.0, accent);
     v.popup_shadow = egui::Shadow {

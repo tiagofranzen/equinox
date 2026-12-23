@@ -149,9 +149,13 @@ impl App {
                                 .selectable(false),
                             );
                             ui.add(
-                                egui::Label::new(RichText::new(subtitle).size(12.0).color(if selected { accent } else { DIM }))
-                                    .truncate()
-                                    .selectable(false),
+                                egui::Label::new(RichText::new(subtitle).size(12.0).color(if selected {
+                                    accent_text(accent)
+                                } else {
+                                    DIM
+                                }))
+                                .truncate()
+                                .selectable(false),
                             );
                         },
                     );
@@ -197,11 +201,9 @@ impl App {
             }
         }
         if let Some(id) = pick {
-            if self.st.mode == equinox::model::Mode::Auto
-                && let Target::Device(device) = &target
-            {
+            if self.st.is_auto(&target) {
                 let name = self.target_name(&target);
-                self.st.assign_output(device, &name, Some(id));
+                self.st.assign(&target, &name, Some(id));
                 self.notify(format!("Setup remembered for {name}"), false);
             } else {
                 self.st.apply_setup(&target, id);

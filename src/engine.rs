@@ -225,7 +225,7 @@ pub fn render(state: &State, devices: &[AudioDevice]) -> String {
     let mut mics = String::new();
     for m in &state.mics {
         let mut body = String::new();
-        emit(&mut body, state, &m.chain, state.mic_bypass);
+        emit(&mut body, state, state.chain(&Target::Mic(m.id.clone())), state.mic_bypass);
         if !body.is_empty() {
             let name = if m.name.is_empty() { "Microphone" } else { &m.name };
             mics.push_str(&format!("\n# {name}\nDevice: {}\n{body}", m.id));

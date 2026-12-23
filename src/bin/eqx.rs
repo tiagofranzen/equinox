@@ -45,6 +45,8 @@ EXAMPLES
 
 MICROPHONES
   eqx mic list                       input devices
+  eqx mode auto --mic default        follow the Windows input (manual to switch back)
+  eqx setup use Voice --mic default  remember Voice for this microphone in Auto
   eqx mic apply solocast             find a microphone in the library and correct it
   eqx use \"voice clarity\" --mic default    any command works on a microphone with --mic
   eqx tone --bass 2 --mic default
@@ -88,7 +90,7 @@ enum Cmd {
     Off,
     /// Flip between on and bypassed.
     Toggle,
-    /// One sound everywhere, manual per-device EQ, or Auto following Windows.
+    /// Output mode, or input mode (auto/manual) with --mic default.
     Mode { mode: ModeArg },
     /// Preamp in dB, or "auto" to prevent clipping automatically.
     Preamp {
@@ -262,7 +264,7 @@ enum BandCmd {
 
 #[derive(Subcommand)]
 enum SetupCmd {
-    /// Keep a playback device flat in Auto until another setup is chosen.
+    /// Keep an input or output flat in Auto until another setup is chosen.
     Unassign {
         #[arg(short, long)]
         device: Option<String>,
@@ -458,7 +460,7 @@ enum ApoCmd {
 enum ModeArg {
     Global,
     Auto,
-    #[value(alias = "per-device", alias = "device", alias = "perdevice")]
+    #[value(alias = "per-device", alias = "device", alias = "perdevice", alias = "manual")]
     PerDevice,
 }
 
@@ -499,9 +501,13 @@ struct Ctx {
 impl Ctx {
     /// A microphone by name, GUID or 'default'. Its entry is created when `write`.
     fn mic_target(&mut self, query: &str, write: bool) -> Result<Target> {
-        let d = devices::find(&self.mics, query)
-            .ok_or_else(|| anyhow!("no microphone matches '{query}' (see `eqx mic list`)"))?
-            .clone();
+        let d = if query.trim().eq_ignore_ascii_case("default") {
+            devices::current_input(&self.mics)
+        } else {
+            devices::find(&self.mics, query)
+        }
+        .ok_or_else(|| anyhow!("no microphone matches '{query}' (see `eqx mic list`)"))?
+        .clone();
         if write {
             self.state.mic_mut(&d.id, &d.label());
         }
@@ -623,7 +629,7 @@ impl Ctx {
         }
         // A microphone with an EQ that the audio engine can't apply yet.
         for d in self.mics.iter().filter(|d| d.active && !d.apo) {
-            if self.state.mic(&d.id).is_some_and(|m| m.chain != equinox::model::Chain::FLAT) {
+            if self.state.chain(&Target::Mic(d.id.clone())) != &equinox::model::Chain::FLAT {
                 eprintln!(
                     "warning: Equalizer APO isn't installed on '{}'; run `eqx apo enable \"{}\"`",
                     d.label(),
@@ -681,7 +687,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Profiles => {
             let in_use: Vec<u64> = std::iter::once(&c.state.global)
                 .chain(c.state.devices.iter().map(|d| &d.chain))
-                .chain(c.state.mics.iter().map(|d| &d.chain))
+                .chain(c.state.mics.iter().map(|d| c.state.chain(&Target::Mic(d.id.clone()))))
                 .filter_map(|ch| ch.profile)
                 .collect();
             c.print(
@@ -725,6 +731,18 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::On => set_bypass(&mut c, Some(false)),
         Cmd::Off => set_bypass(&mut c, Some(true)),
         Cmd::Toggle => set_bypass(&mut c, None),
+        Cmd::Mode { mode } if c.mic.is_some() => {
+            c.state.input_auto = match mode {
+                ModeArg::Global => bail!("Microphones support auto or manual mode"),
+                ModeArg::Auto => true,
+                ModeArg::PerDevice => false,
+            };
+            devices::link_new_inputs(&mut c.state, &c.mics);
+            c.commit()?;
+            let name = if c.state.input_auto { "auto" } else { "manual" };
+            c.print(|| format!("input mode: {name}"), || json!({"input_mode": name}));
+            Ok(())
+        }
         Cmd::Mode { mode } => {
             c.state.mode = match mode {
                 ModeArg::Global => Mode::Global,
@@ -1060,6 +1078,7 @@ fn status(c: &Ctx) -> Result<()> {
     let (eff, active) = engine::effective(&c.state, &ctx);
     let apo = apo::detect();
     let default = c.devices.iter().find(|d| d.default);
+    let input_mode = if c.state.input_auto { "auto" } else { "manual" };
     let targets: Vec<(String, Target)> = match c.state.mode {
         Mode::Auto => c
             .devices
@@ -1121,10 +1140,14 @@ fn status(c: &Ctx) -> Result<()> {
                 .iter()
                 .filter(|d| d.active && (d.default || eff.mic(&d.id).is_some()))
                 .collect();
-            if !mics.is_empty() {
-                s += &format!("\nMicrophones  {}\n", if eff.mic_bypass { "○ bypassed" } else { "● on" });
+            if c.state.input_auto || !mics.is_empty() {
+                s += &format!("\nMicrophones  {input_mode}  {}\n", if eff.mic_bypass { "○ bypassed" } else { "● on" });
                 for d in mics {
-                    let (desc, r) = chain_summary(&eff, eff.chain(&Target::Mic(d.id.clone())));
+                    let t = Target::Mic(d.id.clone());
+                    let (mut desc, r) = chain_summary(&eff, eff.chain(&t));
+                    if c.state.input_auto && let Some(s) = eff.active_setup_for(&t).and_then(|id| eff.setup(id)) {
+                        desc = format!("{} · {desc}", s.name);
+                    }
                     s += &format!(
                         "{} {:<34} {desc:<34} preamp {}{}\n",
                         if d.default { "▸" } else { " " },
@@ -1148,11 +1171,14 @@ fn status(c: &Ctx) -> Result<()> {
                     json!({"name": n, "setup":eff.active_setup_for(t).and_then(|id|eff.setup(id)).map(|s|&s.name), "summary": desc, "profile": ch.profile, "correction": ch.correction.as_ref().map(|c| &c.name), "strength": ch.strength, "preamp": r.preamp, "peak": r.peak})
                 }).collect::<Vec<_>>(),
                 "active_rules": rules,
+                "input_mode": input_mode,
                 "microphones_enabled": !eff.mic_bypass,
                 "microphones": c.mics.iter().filter(|d| d.active).map(|d| {
-                    let ch = eff.chain(&Target::Mic(d.id.clone()));
+                    let target = Target::Mic(d.id.clone());
+                    let setup = eff.active_setup_for(&target).and_then(|id| eff.setup(id)).map(|s| &s.name);
+                    let ch = eff.chain(&target);
                     let (desc, r) = chain_summary(&eff, ch);
-                    json!({"id": d.id, "name": d.label(), "default": d.default, "apo": d.apo, "summary": desc, "profile": ch.profile, "correction": ch.correction.as_ref().map(|c| &c.name), "strength": ch.strength, "preamp": r.preamp})
+                    json!({"id": d.id, "name": d.label(), "default": d.default, "apo": d.apo, "setup": setup, "summary": desc, "profile": ch.profile, "correction": ch.correction.as_ref().map(|c| &c.name), "strength": ch.strength, "preamp": r.preamp})
                 }).collect::<Vec<_>>(),
             })
         },
@@ -1266,8 +1292,8 @@ fn setup_cmd(c: &mut Ctx, cmd: SetupCmd) -> Result<()> {
     let mic = c.mic.is_some();
     match cmd {
         SetupCmd::Unassign { device } => {
-            if mic || c.state.mode != Mode::Auto {
-                bail!("Use setup unassign on an output in Auto mode");
+            if (mic && !c.state.input_auto) || (!mic && c.state.mode != Mode::Auto) {
+                bail!("Enable Auto for this device before unassigning its setup");
             }
             let t = c.target(&device, true)?;
             c.state.set_active_setup(&t, None);

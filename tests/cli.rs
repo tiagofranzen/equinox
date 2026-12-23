@@ -129,3 +129,24 @@ fn cli_reports_the_winning_bypass_rule() {
     assert_eq!(result["rule"], id);
     assert_eq!(f.json(&["curve"])["bypassed"], true);
 }
+
+#[test]
+fn input_and_output_modes_are_independent_even_without_a_default_mic() {
+    let f = Fixture::new();
+    assert_eq!(f.json(&["status"])["input_mode"], "manual");
+    assert_eq!(f.json(&["mode", "auto", "--mic", "default"])["input_mode"], "auto");
+    let status = f.json(&["status"]);
+    assert_eq!(status["input_mode"], "auto");
+    assert_eq!(status["mode"], "global");
+    f.json(&["mode", "auto"]);
+    let status = f.json(&["status"]);
+    assert_eq!(status["mode"], "auto");
+    assert_eq!(status["input_mode"], "auto");
+    let before = f.snapshot();
+    f.run(&["mode", "global", "--mic", "default"], false);
+    assert_eq!(before, f.snapshot());
+    f.json(&["mode", "manual", "--mic", "default"]);
+    let status = f.json(&["status"]);
+    assert_eq!(status["input_mode"], "manual");
+    assert_eq!(status["mode"], "auto");
+}

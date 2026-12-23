@@ -8,6 +8,31 @@ use super::App;
 use super::theme::*;
 
 impl App {
+    pub(super) fn accent_picker(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Accent").color(TEXT));
+        ui.horizontal_wrapped(|ui| {
+            for (name, rgb) in ACCENTS {
+                let [r, g, b] = rgb;
+                let color = Color32::from_rgb(r, g, b);
+                let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                let selected = self.st.settings.accent == rgb;
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), selected, name));
+                ui.painter().circle_filled(rect.center(), 10.0, color);
+                if selected || resp.has_focus() || resp.hovered() {
+                    let stroke = if selected { Stroke::new(2.0, WHITE) } else { Stroke::new(1.0, DIM) };
+                    ui.painter().circle_stroke(rect.center(), 13.0, stroke);
+                }
+                if resp.clicked() && !selected {
+                    self.set_accent(ui.ctx(), rgb);
+                }
+                resp.on_hover_text(format!("{name} · #{r:02X}{g:02X}{b:02X}"));
+            }
+            if let Some((name, _)) = ACCENTS.iter().find(|(_, rgb)| *rgb == self.st.settings.accent) {
+                ui.label(RichText::new(*name).size(12.5).color(TEXT));
+            }
+        });
+    }
+
     pub fn settings_page(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(ui, |ui| super::centered(ui, 780.0, |ui| {
@@ -70,21 +95,7 @@ impl App {
                     self.st.settings.band_curves = b;
                 }
                 ui.add_space(4.0);
-                ui.label(RichText::new("Accent").color(TEXT));
-                ui.horizontal(|ui| {
-                    for rgb in ACCENTS {
-                        let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                        let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-                        let sel = self.st.settings.accent == rgb;
-                        ui.painter().circle_filled(r.center(), 10.0, c);
-                        if sel {
-                            ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(1.5, WHITE));
-                        }
-                        if resp.clicked() {
-                            self.set_accent(&ctx, rgb);
-                        }
-                    }
-                });
+                self.accent_picker(ui);
             });
 
             section(ui, "Equalizer APO", |ui| match self.apo.clone() {
@@ -246,14 +257,14 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(eqx.display().to_string()).monospace().size(11.5).color(DIM));
-                    if flat(ui, RichText::new("Copy path").size(11.5).color(self.accent)).clicked() {
+                    if flat(ui, RichText::new("Copy path").size(11.5).color(accent_text(self.accent))).clicked() {
                         ctx.copy_text(eqx.display().to_string());
                         self.notify("Copied", false);
                     }
                     if let Some(dir) = eqx.parent() {
                         if sys::on_user_path(dir) {
                             ui.label(RichText::new("· on PATH").size(11.5).color(GOOD));
-                        } else if flat(ui, RichText::new("Add to PATH").size(11.5).color(self.accent))
+                        } else if flat(ui, RichText::new("Add to PATH").size(11.5).color(accent_text(self.accent)))
                             .on_hover_text("Lets you type eqx in any new terminal")
                             .clicked()
                         {

@@ -365,6 +365,7 @@ impl App {
         app.mlib.lib = Arc::new(miclib::cached());
         app.refresh_apo();
         devices::link_new_outputs(&mut app.st, &app.devices);
+        devices::link_new_inputs(&mut app.st, &app.mics);
         app.push();
         // Both libraries are re-checked on every start.
         app.load_index(ctx);
@@ -734,9 +735,9 @@ impl App {
         let pointer_down = ctx.input(|i| i.pointer.any_down());
 
         if self.st != self.applied {
-            if self.st.mode == Mode::Auto {
-                for link in self.st.auto_outputs.iter_mut().filter(|l| l.name.is_empty()) {
-                    if let Some(device) = self.devices.iter().find(|d| d.id == link.id) {
+            for (links, devices) in [(&mut self.st.auto_outputs, &self.devices), (&mut self.st.auto_inputs, &self.mics)] {
+                for link in links.iter_mut().filter(|l| l.name.is_empty()) {
+                    if let Some(device) = devices.iter().find(|d| d.id == link.id) {
                         link.name = device.label();
                     }
                 }
@@ -784,13 +785,10 @@ impl App {
             }
         }
 
-        // Refresh Auto every second. Finish a drag on its original output.
-        let interval = if self.st.mode == Mode::Auto {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs(2)
-        };
-        if now.duration_since(self.last_devices) >= interval && !(pointer_down && self.st.mode == Mode::Auto) {
+        // Refresh Auto every second. Finish a drag on its original device.
+        let auto = self.st.mode == Mode::Auto || self.st.input_auto;
+        let interval = if auto { Duration::from_secs(1) } else { Duration::from_secs(2) };
+        if now.duration_since(self.last_devices) >= interval && !(pointer_down && auto) {
             self.last_devices = now;
             let (fresh, fresh_mics) = (devices::list(), devices::list_capture());
             let changed = fresh != self.devices || fresh_mics != self.mics;
@@ -798,6 +796,7 @@ impl App {
             self.mics = fresh_mics;
             if changed {
                 devices::link_new_outputs(&mut self.st, &self.devices);
+                devices::link_new_inputs(&mut self.st, &self.mics);
                 self.compute_suggestions();
             }
             self.repair_microphones(ctx);
@@ -827,6 +826,7 @@ impl App {
             self.toast = None;
         }
 
+        self.sync_target();
         // "Hear yourself" follows the Microphone page and the selected microphone.
         let listen_to = match (&self.page, &self.target) {
             (Page::Mic, Target::Mic(id)) => Some(id.clone()),
@@ -946,7 +946,8 @@ impl App {
         if self.page != Page::Mic {
             if self.target.is_mic() {
                 self.target = self.out_target.clone();
-                self.sel_band = None;
+                self.clear_eq_selection();
+                self.monitor = None;
             }
             if self.st.mode == Mode::Auto {
                 self.follow_windows();
@@ -956,32 +957,36 @@ impl App {
             self.out_target = self.target.clone();
             return;
         }
-        let known = self
-            .mic_sel
-            .as_deref()
-            .is_some_and(|id| self.mics.iter().any(|d| d.id == id) || self.st.mic(id).is_some());
-        if !known {
-            self.mic_sel = self
-                .mics
-                .iter()
-                .find(|d| d.default && d.active)
-                .or(self.mics.iter().find(|d| d.active))
-                .or(self.mics.first())
-                .map(|d| d.id.clone())
-                .or_else(|| self.st.mics.first().map(|m| m.id.clone()));
-        }
-        match self.mic_sel.clone().map(Target::Mic) {
-            Some(t) if self.target != t => {
-                if !self.target.is_mic() {
-                    self.out_target = self.target.clone();
-                }
-                self.target = t;
-                self.sel_band = None;
+        let current = devices::current_input(&self.mics);
+        let selected = if self.st.input_auto {
+            current.map(|d| d.id.clone())
+        } else {
+            let known = self
+                .mic_sel
+                .as_deref()
+                .is_some_and(|id| self.mics.iter().any(|d| d.id == id) || self.st.mic(id).is_some());
+            if !known {
+                self.mic_sel = current
+                    .or_else(|| self.mics.iter().find(|d| d.active))
+                    .or_else(|| self.mics.first())
+                    .map(|d| d.id.clone())
+                    .or_else(|| self.st.mics.first().map(|m| m.id.clone()));
             }
-            Some(_) => {}
-            // No microphone at all: the page shows a note instead of an editor.
-            None if self.target.is_mic() => self.target = self.out_target.clone(),
-            None => {}
+            self.mic_sel.clone()
+        };
+        if !self.target.is_mic() {
+            self.out_target = self.target.clone();
+        }
+        let next = selected.map(Target::Mic).unwrap_or_else(|| self.out_target.clone());
+        if self.target != next {
+            self.target = next;
+            self.clear_eq_selection();
+            self.mlib.open = false;
+            self.mic_verdict = None;
+            // Monitoring a different microphone requires a fresh click.
+            if self.st.input_auto || !self.target.is_mic() {
+                self.monitor = None;
+            }
         }
     }
 
@@ -1029,6 +1034,7 @@ impl App {
                     }
                     if resp.clicked() {
                         self.page = p;
+                        self.sync_target();
                     }
                     ui.add_space(6.0);
                 }
@@ -1379,8 +1385,11 @@ impl eframe::App for App {
         self.poll_update();
         self.poll_picker();
         self.tick(&ctx);
-        self.sync_target();
         self.shortcuts(&ctx);
+        // Undo, redo and merged changes can restore a different theme.
+        if self.st.settings.accent != [self.accent.r(), self.accent.g(), self.accent.b()] {
+            self.set_accent(&ctx, self.st.settings.accent);
+        }
         self.layout(ui);
         if ctx.input(|i| i.viewport().close_requested()) && self.st != *self.store.saved() {
             self.save_changes();
