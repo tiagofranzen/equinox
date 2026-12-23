@@ -112,7 +112,11 @@ impl App {
         ui.vertical_centered(|ui| {
             heading(ui, "No microphone found");
             ui.add_space(6.0);
-            ui.label(RichText::new("Plug one in, or turn it on in Windows Sound settings, and it will show up here.").color(DIM));
+            ui.label(RichText::new(if cfg!(windows) {
+                "Plug one in, or turn it on in Windows Sound settings, and it will show up here."
+            } else {
+                "Plug one in and it will show up here."
+            }).color(DIM));
         });
     }
 
@@ -178,7 +182,11 @@ impl App {
                         }
                     });
                 });
+            // "Hear yourself" needs the Windows audio session for now.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !cfg!(windows) {
+                    return;
+                }
                 let label = if listening { "■  Stop listening" } else { "🎧  Hear yourself" };
                 let text = RichText::new(label).size(13.0).family(semibold());
                 let button = if listening {
@@ -1035,6 +1043,9 @@ impl App {
                 ui.label(RichText::new(t).size(11.5).color(DIM));
             });
             ui.add_space(2.0);
+            if mic && !cfg!(windows) {
+                return;
+            }
             if mic {
                 self.mic_check_row(ui);
                 // Microphones are one channel; in place of balance, how loud you hear yourself.

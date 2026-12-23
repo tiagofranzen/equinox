@@ -244,6 +244,9 @@ pub fn apply(state: &State, #[cfg_attr(not(windows), allow(unused_variables))] d
             Ok(w) => rep.written = w,
             Err(e) => rep.error = Some(format!("can't write the Easy Effects preset: {e}")),
         }
+        if let Err(e) = crate::easyeffects::apply_mic(&eff) {
+            rep.error.get_or_insert(format!("can't write the Easy Effects microphone preset: {e}"));
+        }
         rep.hooked = a.hooked();
     }
     rep.apo = Some(a);

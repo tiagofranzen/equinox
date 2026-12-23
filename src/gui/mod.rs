@@ -912,8 +912,8 @@ impl App {
                     (Page::Automation, "Automation"),
                     (Page::Settings, "Settings"),
                 ] {
-                    // Microphone EQ and automation are Windows-only for now.
-                    if !cfg!(windows) && matches!(p, Page::Mic | Page::Automation) {
+                    // Automation is Windows-only for now.
+                    if !cfg!(windows) && p == Page::Automation {
                         continue;
                     }
                     let sel = self.page == p;

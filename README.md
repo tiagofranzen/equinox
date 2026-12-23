@@ -113,9 +113,11 @@ packaging/linux/install.sh              # builds, installs to ~/.local, adds a l
 packaging/linux/install.sh --uninstall  # removes it; settings in ~/.config/equinox stay
 ```
 
-**What works:** profiles and setups, simple and parametric EQ, headphone corrections from AutoEq, preamp, balance, the live spectrum, the `eqx` command line.
+**What works:** profiles and setups, simple and parametric EQ, headphone corrections from AutoEq, microphone EQ, preamp, balance, the live spectrum, the `eqx` command line.
 
-**What doesn't (Windows only):** per-device chains and automation rules, microphone EQ, the tray agent, hotkeys, self-update. One sound is applied to the default output.
+**What doesn't (Windows only):** per-device chains and automation rules, the tray agent, hotkeys, self-update. One sound is applied to the default output.
+
+**Microphone EQ:** the **Microphone** tab (without Hear yourself and the measured check, which are Windows-only) writes an Easy Effects input preset named **Equinox Mic — \<profile\>** for your default microphone. Easy Effects processes one input at a time, so only that microphone's chain is live; switch the default source and the matching chain is used on the next change. Enable EQ on a microphone in the tab once; until then your own Easy Effects input preset is left alone. Apps must record from Easy Effects' *Easy Effects Source* (PipeWire usually makes it the default).
 
 Notes: Easy Effects has 32 EQ bands, so very large profiles are cut to fit. equinox only writes its own preset file and never touches your other presets. Settings live in `~/.config/equinox`; the preset is in Easy Effects' data folder (Settings → Easy Effects shows the path and has **Reapply**).
 

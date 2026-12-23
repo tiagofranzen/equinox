@@ -844,6 +844,9 @@ fn run(cli: Cli) -> Result<()> {
             c.commit()?;
             let flavor = equinox::easyeffects::flavor().ok_or_else(|| anyhow!("Easy Effects is not installed"))?;
             equinox::easyeffects::load_wait(flavor, &equinox::easyeffects::current_name());
+            if let Some(mic) = equinox::easyeffects::current_mic_name() {
+                equinox::easyeffects::load_wait(flavor, &mic);
+            }
             c.print(|| "loaded".into(), || json!({"loaded": true}));
             Ok(())
         }
