@@ -11,6 +11,15 @@ permissions:
   contents: write
 
 jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
   build:
     runs-on: windows-latest
     strategy:
@@ -33,7 +42,9 @@ jobs:
 
       - name: Test
         if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: cargo test --locked
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}

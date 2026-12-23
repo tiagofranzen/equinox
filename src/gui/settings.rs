@@ -144,7 +144,12 @@ impl App {
 
             section(ui, "General", |ui| {
                 let mut on = self.autostart;
-                if switch_row(ui, &mut on, self.accent, "Start with Windows", "Runs the tray agent at sign-in. Equalizer APO keeps the EQ applied even without it.") {
+                let (title, hint) = if cfg!(windows) {
+                    ("Start with Windows", "Runs the tray agent at sign-in. Equalizer APO keeps the EQ applied even without it.")
+                } else {
+                    ("Apply EQ at login", "Starts Easy Effects with your equinox preset when you log in. The equinox window stays closed.")
+                };
+                if switch_row(ui, &mut on, self.accent, title, hint) {
                     if on {
                         self.start_agent(AgentRequest::StartWithWindows);
                     } else {
@@ -196,12 +201,81 @@ impl App {
                 if switch_row(ui, &mut b, self.accent, "Show each band's shape", "Faint per-band curves in the graph.") {
                     self.st.settings.band_curves = b;
                 }
+                let mut pr = self.st.settings.preferred_range;
+                if switch_row(ui, &mut pr, self.accent, "Harman target and range", "Shows the Harman target and the range most listeners like behind the graph (bass up to +6 dB or down 3 dB; mids and treble about ±2-3 dB, a rough guess). With a headphone correction applied, the white line is roughly what you hear: the target plus your profile.") {
+                    self.st.settings.preferred_range = pr;
+                }
+                if self.st.settings.preferred_range {
+                    let mut ie = self.st.settings.target_in_ear;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Target for").color(TEXT));
+                        if segmented(ui, &mut ie, &[(false, "Headphones"), (true, "Earphones")], self.accent) {
+                            self.st.settings.target_in_ear = ie;
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Layout").color(TEXT));
+                    ui.label(RichText::new("Drag the side bar, graph and card edges to resize.").size(11.5).color(DIM));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ghost(ui, "Reset").clicked() {
+                            self.graph_h = 0.0;
+                            self.right_w = 0.0;
+                            let s = &mut self.st.settings;
+                            (s.sidebar_w, s.graph_h, s.right_w) = (0.0, 0.0, 0.0);
+                            self.sidebar_reset = true;
+                        }
+                    });
+                });
                 ui.add_space(4.0);
                 self.accent_picker(ui);
             });
 
-            section(ui, "Rigol Audio", |ui| self.rigol_audio(ui));
+            if cfg!(windows) {
+                section(ui, "Rigol Audio", |ui| self.rigol_audio(ui));
+            }
 
+            section(ui, "Profiles", |ui| {
+                ui.label(RichText::new("Deleted one of the starter profiles (Bass Boost, Warm, Bright...)? Bring it back with its original settings. Ones you still have under their original name are left alone.").size(11.5).color(DIM));
+                ui.add_space(6.0);
+                if ghost(ui, "Restore starter profiles").clicked() {
+                    let added = self.st.restore_starter_presets();
+                    if added.is_empty() {
+                        self.notify("All starter profiles are already there", false);
+                    } else {
+                        self.notify(format!("Restored {}", added.join(", ")), false);
+                    }
+                }
+            });
+
+            #[cfg(not(windows))]
+            section(ui, "Easy Effects", |ui| match self.apo.clone() {
+                None => {
+                    ui.label(RichText::new("Easy Effects isn't installed. equinox hands your sound to it as a preset.").color(DIM));
+                }
+                Some(a) => {
+                    kv(ui, "Version", &a.version);
+                    kv(ui, "Preset", &a.our_file().display().to_string());
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Loading the equinox preset replaces whatever plugins the active Easy Effects output preset had.")
+                            .size(11.5)
+                            .color(DIM),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if primary(ui, self.accent, "Reapply").clicked() {
+                            self.hook_apo();
+                        }
+                        if ghost(ui, "Open folder").clicked() {
+                            sys::open_path(&a.config);
+                        }
+                    });
+                }
+            });
+
+            #[cfg(windows)]
             section(ui, "Equalizer APO", |ui| match self.apo.clone() {
                 None => {
                     ui.label(RichText::new("Not installed. equinox writes its filters for Equalizer APO, which does the processing inside Windows audio.").color(DIM));
@@ -269,6 +343,7 @@ impl App {
                 }
             });
 
+            #[cfg(windows)]
             section(ui, "Updates", |ui| {
                 let mut au = self.st.settings.auto_update;
                 if switch_row(ui, &mut au, self.accent, "Check for updates when equinox starts", "Asks GitHub for the latest release. This fork only warns; it never installs updates.") {
@@ -338,6 +413,7 @@ impl App {
                 }
             });
 
+            #[cfg(windows)]
             section(ui, "Command line", |ui| {
                 let installed = sys::install_dir();
                 let eqx = if installed.join("eqx.exe").exists() { installed.join("eqx.exe") } else { equinox::paths::app_exe().with_file_name("eqx.exe") };

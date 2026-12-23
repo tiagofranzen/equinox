@@ -300,13 +300,7 @@ pub fn set_name(name: &str) -> Result<bool, String> {
 
 /// What a chain is called: its profile and/or correction, e.g. "Warm + SoloCast".
 pub fn eq_name(state: &crate::model::State, chain: &crate::model::Chain) -> Option<String> {
-    let profile = chain
-        .profile
-        .and_then(|id| state.profiles.iter().find(|p| p.id == id))
-        .map(|p| p.name.trim().to_string());
-    let correction = chain.correction.as_ref().map(|c| c.name.trim().to_string());
-    let parts: Vec<String> = profile.into_iter().chain(correction).filter(|s| !s.is_empty()).collect();
-    (!parts.is_empty()).then(|| parts.join(" + "))
+    crate::engine::eq_name(state, chain)
 }
 
 /// Keep the pack's name on the EQ of the microphone running it (the first

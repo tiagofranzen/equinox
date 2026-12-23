@@ -54,6 +54,7 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn scope_uses_the_tray_without_changing_eq() {
     let f = Fixture::new();
@@ -77,6 +78,7 @@ fn scope_uses_the_tray_without_changing_eq() {
     assert_eq!(f.snapshot().1, before);
 }
 
+#[cfg(windows)]
 #[test]
 fn failed_scope_off_survives_restart_and_unrelated_edits() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -107,6 +109,7 @@ fn failed_scope_off_survives_restart_and_unrelated_edits() {
     assert_eq!(fs::read(&state).unwrap(), b"{");
 }
 
+#[cfg(windows)]
 #[test]
 fn choosing_microphone_source_does_not_restart_a_disabled_agent() {
     let f = Fixture::new();
@@ -176,6 +179,7 @@ fn broken_state_blocks_writes() {
     assert_eq!(fs::read_to_string(path).unwrap(), "{");
     assert!(!f.0.join("apo/equinox.txt").exists());
 }
+#[cfg(windows)]
 #[test]
 fn cli_reports_the_winning_bypass_rule() {
     use equinox::model::{Action, Rule, State, Trigger};

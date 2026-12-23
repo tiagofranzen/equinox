@@ -185,6 +185,11 @@ pub struct App {
     pub update_snoozed: bool,
     /// Microphones where a Windows effect pack is running instead of the EQ.
     pub enh_blocked: Vec<String>,
+    /// Dragged layout while a splitter is held; saved to the settings on release.
+    pub graph_h: f32,
+    pub right_w: f32,
+    /// Snap the side bar back to its default width on the next frame.
+    pub sidebar_reset: bool,
     /// Ones already switched this run, so a setting that won't stick isn't fought over.
     enh_tried: std::collections::HashSet<String>,
     enh_rx: Option<Receiver<(String, Result<bool, String>)>>,
@@ -225,8 +230,6 @@ pub struct App {
     /// Graph dB range, frozen while dragging.
     pub span: f32,
     pub curve_cache: Option<Arc<graph::Curves>>,
-    /// User adjustment (px) added to the automatic graph height.
-    pub graph_adjust: f32,
     pub picker: devices_ui::Picker,
 }
 
@@ -251,6 +254,8 @@ pub fn run(page: Option<&str>, after_update: bool) {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(sys::WINDOW_TITLE)
+            // Matches equinox.desktop, so the launcher, taskbar and window share one icon.
+            .with_app_id("equinox")
             .with_icon(icon)
             .with_inner_size([1240.0, 820.0])
             .with_min_inner_size([980.0, 680.0])
@@ -300,6 +305,9 @@ impl App {
             update_rx: None,
             update_snoozed: false,
             enh_blocked: Vec::new(),
+            sidebar_reset: false,
+            graph_h: st.settings.graph_h,
+            right_w: st.settings.right_w,
             enh_tried: Default::default(),
             enh_rx: None,
             mic_check_rx: None,
@@ -356,7 +364,6 @@ impl App {
             procs: Vec::new(),
             span: 12.0,
             curve_cache: None,
-            graph_adjust: 0.0,
             picker: Default::default(),
             st,
         }
@@ -386,13 +393,15 @@ impl App {
         app.load_miclib(ctx);
         app.compute_suggestions();
         if first_run && std::env::var_os("EQUINOX_HOME").is_none() {
-            // Starting with Windows is the default; Settings turns it off.
-            match sys::set_autostart(true) {
-                Ok(()) => {
-                    app.autostart = true;
-                    app.notify("equinox will start with Windows (change in Settings)", false);
+            // Starting with Windows is the default there; on Linux it is opt-in.
+            if cfg!(windows) {
+                match sys::set_autostart(true) {
+                    Ok(()) => {
+                        app.autostart = true;
+                        app.notify("equinox will start with Windows (change in Settings)", false);
+                    }
+                    Err(e) => app.notify(format!("couldn't set up autostart: {e}"), true),
                 }
-                Err(e) => app.notify(format!("couldn't set up start with Windows: {e}"), true),
             }
             app.st.settings.setup_done = true;
             app.applied = app.st.clone();
@@ -420,7 +429,8 @@ impl App {
 
     /// Ask GitHub whether there is a newer release.
     pub fn check_update(&mut self, ctx: &egui::Context, manual: bool) {
-        if matches!(self.update, UpdateState::Checking) {
+        // Releases are Windows executables; on Linux you rebuild from source.
+        if !cfg!(windows) || matches!(self.update, UpdateState::Checking) {
             return;
         }
         self.update = UpdateState::Checking;
@@ -1109,6 +1119,10 @@ impl App {
                     (Page::Automation, "Automation"),
                     (Page::Settings, "Settings"),
                 ] {
+                    // Automation is Windows-only for now.
+                    if !cfg!(windows) && p == Page::Automation {
+                        continue;
+                    }
                     let sel = self.page == p;
                     let t = RichText::new(label).size(13.5).color(if sel { WHITE } else { DIM });
                     let resp = ui.add(egui::Button::new(if sel { t.family(semibold()) } else { t }).frame(false));
@@ -1258,6 +1272,11 @@ impl App {
                 return;
             }
             let (dot, text) = match (&self.apo, self.hooked) {
+                (None, _) if !cfg!(windows) => (BAD, "Easy Effects not found".to_string()),
+                (Some(a), hooked) if !cfg!(windows) => (
+                    if hooked { GOOD } else { WARN },
+                    format!("{} · {}", a.version, if hooked { a.preset_name() } else { "waiting for the first change".to_string() }),
+                ),
                 (None, _) => (BAD, "Equalizer APO not installed".to_string()),
                 (Some(a), false) => (WARN, format!("Equalizer APO {} · not loading equinox", a.version)),
                 (Some(a), true) => {
@@ -1394,10 +1413,18 @@ impl App {
 
 impl App {
     fn layout(&mut self, ui: &mut egui::Ui) {
-        self.layout_with_sidebar(ui, 210.0);
+        let want = if self.st.settings.sidebar_w > 0.0 { self.st.settings.sidebar_w } else { 210.0 };
+        // Remember the width once the drag is over.
+        if let Some(w) = self.layout_with_sidebar(ui, want)
+            && !ui.input(|i| i.pointer.any_down())
+            && (w - want).abs() > 0.5
+        {
+            self.st.settings.sidebar_w = w;
+        }
     }
 
-    fn layout_with_sidebar(&mut self, ui: &mut egui::Ui, sidebar_width: f32) {
+    /// Returns the setups side bar's width when it is showing.
+    fn layout_with_sidebar(&mut self, ui: &mut egui::Ui, sidebar_width: f32) -> Option<f32> {
         let ctx = ui.ctx().clone();
 
         egui::Panel::top("title")
@@ -1411,14 +1438,17 @@ impl App {
             .show_separator_line(false)
             .show(ui, |ui| self.status_bar(ui));
         let waiting = self.page == Page::Eq && self.st.mode == Mode::Auto && !matches!(self.target, Target::Device(_));
+        let mut width = None;
         if self.sidebar_open && !waiting && (self.page == Page::Eq || (self.page == Page::Mic && self.target.is_mic())) {
-            egui::Panel::left("setups")
+            let range = if std::mem::take(&mut self.sidebar_reset) { 210.0..=210.0 } else { 150.0..=420.0 };
+            let panel = egui::Panel::left("setups")
                 .resizable(true)
                 .default_size(sidebar_width)
-                .size_range(150.0..=420.0)
+                .size_range(range)
                 .frame(egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, LINE)))
                 .show_separator_line(false)
                 .show(ui, |ui| self.setups_panel(ui));
+            width = Some(panel.response.rect.width());
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             egui::Frame::new()
@@ -1445,6 +1475,7 @@ impl App {
         self.resize_edges(ui);
         ui.painter()
             .rect_stroke(ctx.content_rect(), 0.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        width
     }
 }
 

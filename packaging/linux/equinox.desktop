@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=equinox
+GenericName=System equalizer
+Comment=System-wide parametric EQ and headphone correction, applied through Easy Effects
+Exec=equinox
+Icon=equinox
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+Keywords=equalizer;eq;audio;headphones;autoeq;
+StartupWMClass=equinox

@@ -118,6 +118,25 @@ That's it. On first launch equinox also turns on **Start with Windows**: it copi
 
 To EQ more outputs or a microphone later, click **Choose devices…** (Output EQ page banner or Settings).
 
+## Linux
+
+On Linux equinox drives [Easy Effects](https://github.com/wwmm/easyeffects) instead of Equalizer APO. It writes your setup as an Easy Effects output preset named **Equinox — \<profile\>** and loads it, so the EQ applies to everything you play, and the spectrum reads what is playing from PipeWire/PulseAudio.
+
+**Needs:** Easy Effects (Flatpak `com.github.wwmm.easyeffects` or a native install), `pactl` and `parec` (PipeWire's Pulse compatibility or PulseAudio).
+
+```sh
+packaging/linux/install.sh              # builds, installs to ~/.local, adds a launcher
+packaging/linux/install.sh --uninstall  # removes it; settings in ~/.config/equinox stay
+```
+
+**What works:** profiles and setups, simple and parametric EQ, headphone corrections from AutoEq, microphone EQ, preamp, balance, the live spectrum, the `eqx` command line.
+
+**What doesn't (Windows only):** per-device chains and automation rules, the tray agent, hotkeys, Rigol streaming, update checks. One sound is applied to the default output.
+
+**Microphone EQ:** the **Microphone** tab (without Hear yourself and the measured check, which are Windows-only) writes an Easy Effects input preset named **Equinox Mic — \<profile\>** for your default microphone. Easy Effects processes one input at a time, so only that microphone's chain is live; switch the default source and the matching chain is used on the next change. Enable EQ on a microphone in the tab once; until then your own Easy Effects input preset is left alone. Apps must record from Easy Effects' *Easy Effects Source* (PipeWire usually makes it the default).
+
+Notes: Easy Effects has 32 EQ bands, so very large profiles are cut to fit. equinox only writes its own preset file and never touches your other presets. Settings live in `~/.config/equinox`; the preset is in Easy Effects' data folder (Settings → Easy Effects shows the path and has **Reapply**).
+
 ## Using equinox
 
 ### Setups and presets
@@ -292,7 +311,9 @@ equinox.exe / eqx.exe ──► %APPDATA%\equinox\state.json   (profiles, device
 
 ## Build from source
 
-Run these commands in this checkout on Windows.
+On Linux: `cargo build --release` (needs a recent Rust and the usual X11/Wayland libraries); see [Linux](#linux) to install.
+
+On Windows, run these commands in this checkout.
 
 ```powershell
 cargo test --locked

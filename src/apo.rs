@@ -5,12 +5,21 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 use winreg::RegKey;
+#[cfg(windows)]
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 
 pub const OUR_FILE: &str = "equinox.txt";
+#[cfg(windows)]
 const BACKUP: &str = "config.before-equinox.txt";
+#[cfg(windows)]
 const INCLUDE: &str = "Include: equinox.txt";
+
+/// `EQUINOX_APO_CONFIG` is set: write a plain config file there and leave the real audio setup alone.
+pub fn redirected() -> bool {
+    std::env::var_os("EQUINOX_APO_CONFIG").is_some()
+}
 
 #[derive(Clone, Debug)]
 pub struct Apo {
@@ -30,6 +39,30 @@ pub fn detect() -> Option<Apo> {
             version: "test".into(),
         });
     }
+    #[cfg(not(windows))]
+    return detect_easyeffects();
+    #[cfg(windows)]
+    detect_windows()
+}
+
+/// Linux: the Easy Effects preset folder stands in for Equalizer APO's config folder.
+#[cfg(not(windows))]
+fn detect_easyeffects() -> Option<Apo> {
+    use crate::easyeffects as ee;
+    use std::sync::OnceLock;
+    static FOUND: OnceLock<Option<(ee::Flavor, String)>> = OnceLock::new();
+    let (flavor, version) = FOUND.get_or_init(|| ee::flavor().map(|f| (f, ee::version(f)))).clone()?;
+    let dir = ee::preset_dir(flavor);
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(Apo {
+        install: dir.clone(),
+        config: dir,
+        version,
+    })
+}
+
+#[cfg(windows)]
+fn detect_windows() -> Option<Apo> {
     let key = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(r"SOFTWARE\EqualizerAPO", KEY_READ)
         .ok()?;
@@ -49,6 +82,12 @@ pub fn detect() -> Option<Apo> {
 }
 
 /// Endpoint GUIDs (lowercase) that Equalizer APO is installed on.
+#[cfg(not(windows))]
+pub fn installed_endpoints() -> HashSet<String> {
+    HashSet::new()
+}
+
+#[cfg(windows)]
 pub fn installed_endpoints() -> HashSet<String> {
     RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(r"SOFTWARE\EqualizerAPO\Child APOs", KEY_READ)
@@ -61,7 +100,16 @@ impl Apo {
         self.config.join("config.txt")
     }
 
+    /// Name of the file equinox writes, without its extension: the preset's name in Easy Effects.
+    pub fn preset_name(&self) -> String {
+        self.our_file().file_stem().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
     pub fn our_file(&self) -> PathBuf {
+        #[cfg(not(windows))]
+        if !redirected() {
+            return crate::easyeffects::file(&self.config, &crate::easyeffects::current_name());
+        }
         self.config.join(OUR_FILE)
     }
 
@@ -72,10 +120,12 @@ impl Apo {
     }
 
     /// config.txt includes our file on an active line.
+    #[cfg(windows)]
     pub fn hooked(&self) -> bool {
         std::fs::read_to_string(self.main_config()).is_ok_and(|t| active_lines(&t).any(|l| l.eq_ignore_ascii_case(INCLUDE)))
     }
 
+    #[cfg(windows)]
     /// Other active lines in config.txt (another EQ app would stack with ours).
     pub fn foreign_lines(&self) -> Vec<String> {
         std::fs::read_to_string(self.main_config())
@@ -88,6 +138,7 @@ impl Apo {
             .unwrap_or_default()
     }
 
+    #[cfg(windows)]
     /// Make config.txt load only equinox, keeping a backup of what was there.
     pub fn take_control(&self) -> std::io::Result<()> {
         let main = self.main_config();
@@ -104,6 +155,7 @@ impl Apo {
         )
     }
 
+    #[cfg(windows)]
     /// Restore the config.txt from before equinox took over.
     pub fn release(&self) -> std::io::Result<()> {
         let main = self.main_config();
@@ -123,8 +175,39 @@ impl Apo {
     pub fn write(&self, text: &str) -> std::io::Result<bool> {
         write_if_changed(&self.our_file(), text)
     }
+
+    /// The preset exists, so Easy Effects can load it.
+    #[cfg(not(windows))]
+    pub fn hooked(&self) -> bool {
+        self.our_file().exists()
+    }
+
+    /// Nothing else shares the chain on Linux.
+    #[cfg(not(windows))]
+    pub fn foreign_lines(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Make Easy Effects use the equinox preset now.
+    #[cfg(not(windows))]
+    pub fn take_control(&self) -> std::io::Result<()> {
+        if !self.our_file().exists() {
+            std::fs::write(self.our_file(), "")?;
+        }
+        match crate::easyeffects::flavor().filter(|_| !redirected()) {
+            Some(f) => crate::easyeffects::load(f, &crate::easyeffects::current_name()),
+            None => Ok(()),
+        }
+    }
+
+    /// Easy Effects keeps whatever preset the user picks next; nothing to restore.
+    #[cfg(not(windows))]
+    pub fn release(&self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
+#[cfg(windows)]
 fn active_lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
 }
@@ -139,7 +222,7 @@ fn write_if_changed(path: &Path, text: &str) -> std::io::Result<bool> {
     Ok(true)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

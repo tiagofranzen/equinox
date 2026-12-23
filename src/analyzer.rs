@@ -6,13 +6,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient,
     IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
 };
+#[cfg(windows)]
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+#[cfg(windows)]
 use windows::core::HSTRING;
 
+#[cfg(windows)]
 use crate::wasapi::Format;
 
 const N: usize = 4096;
@@ -133,6 +137,7 @@ impl Drop for Analyzer {
     }
 }
 
+#[cfg(windows)]
 fn capture_loop(source: Source, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>) {
     crate::sys::com_init();
     while !stop.load(Ordering::Relaxed) {
@@ -142,6 +147,7 @@ fn capture_loop(source: Source, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>) {
     }
 }
 
+#[cfg(windows)]
 unsafe fn capture_session(source: &Source, ring: &Mutex<Ring>, stop: &AtomicBool) -> windows::core::Result<()> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -207,6 +213,65 @@ unsafe fn capture_session(source: &Source, ring: &Mutex<Ring>, stop: &AtomicBool
         }
         let _ = client.Stop();
         Ok(())
+    }
+}
+
+/// Linux: read the default sink's monitor (what is playing, after Easy Effects)
+/// through `parec`, which works on both PipeWire and PulseAudio.
+#[cfg(not(windows))]
+fn capture_loop(source: Source, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    const RATE: u32 = 48_000;
+    while !stop.load(Ordering::Relaxed) {
+        let device = match &source {
+            Source::Output => "@DEFAULT_MONITOR@".to_string(),
+            Source::Mic(id) => id.clone(),
+        };
+        let child = Command::new("parec")
+            .args(["--format=float32le", "--channels=1", "--rate=48000", "--latency-msec=20", "-d", &device])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut child) = child {
+            if let Ok(mut r) = ring.lock() {
+                r.rate = RATE;
+            }
+            if let Some(mut out) = child.stdout.take() {
+                let mut buf = [0u8; 4096];
+                let mut carry: Vec<u8> = Vec::new();
+                // `@DEFAULT_MONITOR@` is resolved once, so restart when the default output changes.
+                let sink = crate::sys::default_output();
+                let mut checked = Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    if matches!(source, Source::Output) && checked.elapsed() > Duration::from_secs(2) {
+                        checked = Instant::now();
+                        if crate::sys::default_output() != sink {
+                            break;
+                        }
+                    }
+                    let Ok(n) = out.read(&mut buf) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    carry.extend_from_slice(&buf[..n]);
+                    let whole = carry.len() / 4 * 4;
+                    if let Ok(mut r) = ring.lock() {
+                        for c in carry[..whole].as_chunks::<4>().0 {
+                            let v = f32::from_le_bytes(*c);
+                            let p = r.pos;
+                            r.buf[p] = v;
+                            r.pos = (p + 1) % N;
+                        }
+                        r.last = Instant::now();
+                    }
+                    carry.drain(..whole);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 

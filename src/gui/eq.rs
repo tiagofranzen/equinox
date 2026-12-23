@@ -87,26 +87,21 @@ impl App {
         // The microphone's Input card has two more rows than the Output card.
         let auto_h = (avail - if mic { 336.0 } else { 318.0 }).clamp(220.0, 560.0);
         let max_h = (avail - 200.0).max(160.0);
-        let graph_h = (auto_h + self.graph_adjust).clamp(160.0, max_h);
+        let graph_h = if self.graph_h > 0.0 { self.graph_h } else { auto_h }.clamp(160.0, max_h);
         self.graph(ui, graph_h);
-        // Drag handle under the graph to resize it.
-        let w = ui.available_width();
-        let (grip, resp) = ui.allocate_exact_size(vec2(w, 10.0), egui::Sense::drag());
+
+        // Splitter between the graph and the controls.
+        let (bar, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::click_and_drag());
+        splitter_grip(ui, &resp, bar, false, self.accent);
         if resp.dragged() {
-            self.graph_adjust = (graph_h + resp.drag_delta().y).clamp(160.0, max_h) - auto_h;
-        }
-        if resp.hovered() || resp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            self.graph_h = (graph_h + resp.drag_delta().y).clamp(160.0, max_h);
         }
         if resp.double_clicked() {
-            self.graph_adjust = 0.0;
+            self.graph_h = 0.0;
         }
-        let c = if resp.hovered() || resp.dragged() { self.accent } else { LINE };
-        ui.painter().line_segment(
-            [grip.center() - vec2(18.0, 0.0), grip.center() + vec2(18.0, 0.0)],
-            Stroke::new(2.0, c),
-        );
-        ui.add_space(2.0);
+        if resp.drag_stopped() || resp.double_clicked() {
+            self.st.settings.graph_h = self.graph_h;
+        }
 
         // A narrow or short window must keep all controls reachable, even
         // with a large sidebar, multiple notices, or a tall graph.
@@ -134,9 +129,11 @@ impl App {
             return;
         }
 
-        let right_w = 344.0;
         let h = ui.available_height();
+        let total_w = ui.available_width();
+        let right_w = if self.right_w > 0.0 { self.right_w } else { 344.0 }.clamp(260.0, (total_w - 300.0).clamp(260.0, 620.0));
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             let left_w = ui.available_width() - right_w - 12.0;
             ui.allocate_ui_with_layout(vec2(left_w, h), Layout::top_down(Align::Min), |ui| {
                 card().show(ui, |ui| {
@@ -144,6 +141,18 @@ impl App {
                     self.controls(ui);
                 });
             });
+            // Splitter between the controls and the cards on the right.
+            let (bar, resp) = ui.allocate_exact_size(vec2(12.0, h), Sense::click_and_drag());
+            splitter_grip(ui, &resp, bar, true, self.accent);
+            if resp.dragged() {
+                self.right_w = (right_w - resp.drag_delta().x).clamp(260.0, (total_w - 300.0).clamp(260.0, 620.0));
+            }
+            if resp.double_clicked() {
+                self.right_w = 0.0;
+            }
+            if resp.drag_stopped() || resp.double_clicked() {
+                self.st.settings.right_w = self.right_w;
+            }
             ui.allocate_ui_with_layout(vec2(right_w, h), Layout::top_down(Align::Min), |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("rightcol")
@@ -169,10 +178,10 @@ impl App {
                 },
             );
             ui.add_space(6.0);
-            let message = if self.st.input_auto {
-                "Connect a microphone or choose a default input in Windows Sound. Your assignments are saved."
-            } else {
-                "Plug one in, or turn it on in Windows Sound settings, and it will show up here."
+            let message = match (self.st.input_auto, cfg!(windows)) {
+                (true, true) => "Connect a microphone or choose a default input in Windows Sound. Your assignments are saved.",
+                (false, true) => "Plug one in, or turn it on in Windows Sound settings, and it will show up here.",
+                (_, false) => "Plug one in and it will show up here.",
             };
             ui.label(RichText::new(message).color(DIM));
         });
@@ -181,7 +190,8 @@ impl App {
     /// Microphone chips on the left, "Hear yourself" on the right.
     fn mic_row(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            if segmented(ui, &mut self.st.input_auto, &[(false, "Manual"), (true, "Auto")], self.accent) {
+            // Easy Effects always processes the default microphone, so Linux has no mode to pick.
+            if cfg!(windows) && segmented(ui, &mut self.st.input_auto, &[(false, "Manual"), (true, "Auto")], self.accent) {
                 equinox::devices::link_new_inputs(&mut self.st, &self.mics);
                 self.monitor = None;
                 self.clear_eq_selection();
@@ -268,6 +278,10 @@ impl App {
     }
 
     fn monitor_controls(&mut self, ui: &mut Ui, sel: &str, listening: bool, meter: bool) {
+        // "Hear yourself" needs the Windows audio session for now.
+        if !cfg!(windows) {
+            return;
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = if listening { "■  Stop listening" } else { "🎧  Hear yourself" };
                 let text = RichText::new(label).size(13.0).family(semibold());
@@ -303,6 +317,17 @@ impl App {
 
     fn target_row(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            // One sound for every output; per-device chains are Windows-only for now.
+            if !cfg!(windows) {
+                let out = self
+                    .devices
+                    .iter()
+                    .find(|d| d.default)
+                    .map(|d| format!("{}  {}", d.form.glyph(), d.label()))
+                    .unwrap_or_default();
+                ui.label(RichText::new(format!("Now playing on {out}")).color(DIM).size(12.5));
+                return;
+            }
             let mut mode = self.st.mode;
             if segmented(
                 ui,
@@ -448,12 +473,14 @@ impl App {
         let missing_on = focus_dev.as_ref().filter(|d| !d.apo && d.active).map(|d| (d.id.clone(), d.label()));
         match (&self.apo, self.hooked, missing_on) {
             (None, _, _) => list.push(Banner::GetApo),
+            // Easy Effects needs no per-device setup; the preset is written on the first change.
+            _ if !cfg!(windows) => {}
             (Some(_), false, Some((id, dev))) => list.push(Banner::Setup(id, dev)),
             (Some(_), false, None) => list.push(Banner::Hook),
             (Some(_), true, Some((id, dev))) => list.push(Banner::InstallOn(id, dev)),
             _ => {}
         }
-        if let Some(d) = focus_dev.as_ref().filter(|d| mic && self.enh_blocked.contains(&d.id)) {
+        if let Some(d) = focus_dev.as_ref().filter(|d| cfg!(windows) && mic && self.enh_blocked.contains(&d.id)) {
             list.push(Banner::Enhancement(d.id.clone(), d.label()));
         }
         if mic && self.apo.is_some() && self.pack == equinox::effectpack::Status::Missing && !self.pack_snoozed {
@@ -482,7 +509,8 @@ impl App {
                 list.push(Banner::Rule(r.id));
             }
         }
-        if let Target::Device(id) = &self.target
+        if cfg!(windows)
+            && let Target::Device(id) = &self.target
             && !self.st.owns_chain(&self.target)
         {
             list.push(Banner::Following(id.clone()));
@@ -522,6 +550,14 @@ impl App {
         egui::ScrollArea::vertical().id_salt("eq-notices").max_height(122.0).auto_shrink([false,true]).show(ui,|ui| {
         for b in list {
             match b {
+                Banner::GetApo if !cfg!(windows) => {
+                    banner(
+                        ui,
+                        BAD,
+                        "equinox needs Easy Effects to process system audio. Install it from Flathub (com.github.wwmm.easyeffects) or your package manager.",
+                        &[],
+                    );
+                }
                 Banner::GetApo => {
                     let msg = "equinox needs Equalizer APO (free, open source) to process system audio. One click downloads it, installs it and turns the EQ on.";
                     if banner(ui, BAD, msg, &["Install"]) == Some(0) {
@@ -839,6 +875,17 @@ impl App {
                         }
                     });
                 });
+                let missing = self.st.missing_starter_presets();
+                if !self.target.is_mic() && missing > 0 {
+                    ui.add_space(6.0);
+                    if flat(ui, RichText::new(format!("Restore {missing} starter preset{}", if missing == 1 { "" } else { "s" })).size(11.5).color(self.accent))
+                        .on_hover_text("Brings back the starter presets you deleted, with their original settings")
+                        .clicked()
+                    {
+                        let added = self.st.restore_starter_presets();
+                        self.notify(format!("Restored {}", added.join(", ")), false);
+                    }
+                }
                 if let Some(p) = pid.and_then(|id| self.st.profile(id))
                     && p.bands.iter().any(|b| b.enabled)
                 {
@@ -1037,6 +1084,7 @@ impl App {
                 Some((name,source)) => {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 16.0;
                             if flat(ui, RichText::new("Remove").size(12.0).color(DIM)).clicked() {
                                 self.st.chain_mut(&self.target).correction = None;
                             }
@@ -1158,6 +1206,9 @@ impl App {
                 ui.label(RichText::new(t).size(11.5).color(DIM));
             });
             ui.add_space(2.0);
+            if mic && !cfg!(windows) {
+                return;
+            }
             if mic {
                 self.mic_check_row(ui);
                 // Microphones are one channel; in place of balance, how loud you hear yourself.
@@ -1708,6 +1759,26 @@ fn suggest_free_freq(bands: &[Band]) -> f32 {
         }
     }
     (best.exp() / 10.0).round() * 10.0
+}
+
+/// The handle of a draggable divider: invisible until hovered or held, with a
+/// resize cursor. `vertical` is a bar you drag left and right.
+fn splitter_grip(ui: &Ui, resp: &egui::Response, rect: egui::Rect, vertical: bool, accent: Color32) {
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(if vertical {
+            egui::CursorIcon::ResizeHorizontal
+        } else {
+            egui::CursorIcon::ResizeVertical
+        });
+        let col = if resp.dragged() { accent } else { DIM };
+        let c = rect.center();
+        let (a, b) = if vertical {
+            (egui::pos2(c.x, c.y - 18.0), egui::pos2(c.x, c.y + 18.0))
+        } else {
+            (egui::pos2(c.x - 22.0, c.y), egui::pos2(c.x + 22.0, c.y))
+        };
+        ui.painter().line_segment([a, b], Stroke::new(3.0, col));
+    }
 }
 
 #[test]

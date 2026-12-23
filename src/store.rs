@@ -2,11 +2,34 @@
 //! merge. Never replace a file we couldn't read or silently resolve a conflict.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Error, ErrorKind};
-use std::os::windows::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::model::{State, write_atomic};
+
+/// Open `path` so that no one else can until the handle closes, even on process
+/// exit. `Ok(None)` means another holder has it.
+#[cfg(windows)]
+fn open_exclusive(path: &Path) -> io::Result<Option<File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    match OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(path) {
+        Err(e) if e.raw_os_error() == Some(32) => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+#[cfg(not(windows))]
+fn open_exclusive(path: &Path) -> io::Result<Option<File>> {
+    use std::os::fd::AsRawFd;
+    let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    match Error::last_os_error() {
+        e if e.kind() == ErrorKind::WouldBlock => Ok(None),
+        e => Err(e),
+    }
+}
 
 pub struct Store {
     path: PathBuf,
@@ -66,21 +89,14 @@ impl Store {
         Ok(())
     }
 
-    // Exclusive Windows handle. Closing the handle, even on process exit,
-    // releases the lock. Never delete the shared lock file between writers.
+    // Never delete the shared lock file between writers.
     fn lock(&self) -> io::Result<File> {
         fs::create_dir_all(self.path.parent().unwrap())?;
         let path = self.path.with_extension("lock");
         for _ in 0..40 {
-            match OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .share_mode(0)
-                .open(&path)
-            {
-                Err(e) if e.raw_os_error() == Some(32) => std::thread::sleep(Duration::from_millis(5)),
-                other => return other,
+            match open_exclusive(&path)? {
+                Some(file) => return Ok(file),
+                None => std::thread::sleep(Duration::from_millis(5)),
             }
         }
         Err(Error::new(ErrorKind::WouldBlock, "Another Equinox window is saving. Please retry."))
@@ -130,12 +146,8 @@ impl Store {
     /// Held by the editor across a drag and the short autosave delay.
     pub fn preview_lock(&self) -> io::Result<File> {
         fs::create_dir_all(self.path.parent().unwrap())?;
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .share_mode(0)
-            .open(self.path.with_extension("preview"))
+        open_exclusive(&self.path.with_extension("preview"))?
+            .ok_or_else(|| Error::new(ErrorKind::WouldBlock, "Another Equinox window is editing."))
     }
 
     /// A preview or delayed tray tick cannot publish over a newer commit.

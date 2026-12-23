@@ -1,17 +1,20 @@
 //! OOS audio display for a paired Rigol. Only the single tray process owns the sender.
+// Streaming is Windows-only for now. The settings stay shared so state.json is the same everywhere.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+#[cfg(windows)]
 mod capture;
+#[cfg_attr(not(windows), path = "scope/control_linux.rs")]
 mod control;
 mod frame;
 #[cfg(test)]
 mod tests;
 
-use std::io::{self, ErrorKind};
-use std::net::{Ipv4Addr, UdpSocket};
+use std::io;
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
 use std::time::{Duration, Instant};
 
-use capture::Capture;
 pub use control::Control;
 use serde::{Deserialize, Serialize};
 
@@ -146,11 +149,17 @@ struct Worker {
 }
 
 impl Worker {
+    #[cfg(not(windows))]
+    fn start(_route: Route) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(windows)]
     fn start(route: Route) -> io::Result<Self> {
         let (quit, stop) = mpsc::channel();
         let status = Arc::new(Mutex::new("Starting"));
         let shared = status.clone();
-        thread::Builder::new().name("rigol-audio".into()).spawn(move || {
+        std::thread::Builder::new().name("rigol-audio".into()).spawn(move || {
             use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
             let report = |s| {
                 if let Ok(mut state) = shared.lock() {
@@ -212,7 +221,11 @@ impl Sender {
     }
 }
 
+#[cfg(windows)]
 fn stream(route: Route, stop: &mpsc::Receiver<()>, control: &Control, report: &impl Fn(&'static str)) -> io::Result<()> {
+    use capture::Capture;
+    use std::io::ErrorKind;
+    use std::net::UdpSocket;
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     socket.connect((route.address, 8779))?;
     socket.set_nonblocking(true)?;

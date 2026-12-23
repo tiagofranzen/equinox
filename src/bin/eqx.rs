@@ -15,6 +15,7 @@ use equinox::devices::{self, AudioDevice};
 use equinox::dsp;
 use equinox::engine::{self, Resolved};
 use equinox::eqtext;
+#[cfg(windows)]
 use equinox::miclib;
 use equinox::model::{Action, Band, Correction, FilterKind, Mode, Profile, State, Target, Tone, Trigger};
 use equinox::model::{BALANCE_LIMIT, PREAMP_MIN, preamp_max};
@@ -179,6 +180,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AutoEqCmd,
     },
+    #[cfg(windows)]
     /// Microphones: devices, the correction library, and hearing yourself.
     Mic {
         #[command(subcommand)]
@@ -199,27 +201,36 @@ enum Cmd {
         #[arg(short, long)]
         device: Option<String>,
     },
+    #[cfg(windows)]
     /// Automation rules.
     Rules {
         #[command(subcommand)]
         cmd: Option<RuleCmd>,
     },
+    #[cfg(windows)]
     /// Equalizer APO integration.
     Apo {
         #[command(subcommand)]
         cmd: ApoCmd,
     },
+    #[cfg(windows)]
     /// Start the tray agent at sign-in.
     Startup { state: OnOff },
+    #[cfg(windows)]
     /// Rigol Audio. Select output or input (default microphone), connect by local IPv4, or use on/off.
     /// Omit the argument to see the current source, destination and tray state.
     Scope { target: Option<String> },
+    #[cfg(windows)]
     /// The background tray agent (rules, hotkeys).
     Agent { action: AgentArg },
+    /// Start Easy Effects with the equinox preset (what the login entry runs).
+    #[cfg(not(windows))]
+    Reload,
     /// Open the equinox window.
     Open,
     /// Re-write the Equalizer APO config from the saved state.
     Apply,
+    #[cfg(windows)]
     /// Check GitHub for a newer upstream release (this fork never self-updates).
     Update {
         #[arg(long)]
@@ -338,6 +349,8 @@ enum ProfileCmd {
     Rm {
         profile: String,
     },
+    /// Bring back any deleted starter profile (Bass Boost, Warm, ...), original settings.
+    Restore,
 }
 
 #[derive(Subcommand)]
@@ -371,6 +384,7 @@ enum AutoEqCmd {
     Refresh,
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum MicCmd {
     /// List input devices.
@@ -432,6 +446,7 @@ enum MicCmd {
     },
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum RuleCmd {
     List,
@@ -440,6 +455,7 @@ enum RuleCmd {
     Rm { rule: String },
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum ApoCmd {
     /// Installation and hook status.
@@ -469,6 +485,7 @@ enum ModeArg {
     PerDevice,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy, ValueEnum)]
 enum AgentArg {
     Start,
@@ -476,6 +493,7 @@ enum AgentArg {
     Status,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy, ValueEnum)]
 enum OnOff {
     On,
@@ -620,8 +638,12 @@ impl Ctx {
         let rep = self.store.publish(|| engine::apply(&self.state, &self.devices, &ctx))?;
         if let Some(e) = rep.error {
             eprintln!("warning: {e}");
-        } else if !rep.hooked {
+        } else if !rep.hooked && cfg!(windows) {
             eprintln!("warning: Equalizer APO isn't loading equinox yet; run `eqx apo hook`");
+        }
+        // Easy Effects works on every output; the per-device checks below are Windows-only.
+        if cfg!(not(windows)) {
+            return Ok(rep.active_rules);
         }
         if self.mic.is_none()
             && let Some(d) = self.devices.iter().find(|d| d.default)
@@ -657,6 +679,7 @@ impl Ctx {
     }
 }
 
+#[cfg(windows)]
 fn scope_command(target: Option<&str>, json: bool) -> Result<()> {
     use equinox::scope::{Control, Settings, Source};
     let control = Control::open()?;
@@ -724,6 +747,7 @@ fn scope_command(target: Option<&str>, json: bool) -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    #[cfg(windows)]
     if let Some(Cmd::Scope { target }) = &cli.cmd {
         return scope_command(target.as_deref(), cli.json);
     }
@@ -970,6 +994,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Autoeq { cmd } => autoeq_cmd(&mut c, cmd),
+        #[cfg(windows)]
         Cmd::Mic { cmd } => mic_cmd(&mut c, cmd),
         Cmd::Strength { percent, device } => {
             let t = c.target(&device, true)?;
@@ -1021,8 +1046,11 @@ fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+        #[cfg(windows)]
         Cmd::Rules { cmd } => rules_cmd(&mut c, cmd.unwrap_or(RuleCmd::List)),
+        #[cfg(windows)]
         Cmd::Apo { cmd } => apo_cmd(&mut c, cmd),
+        #[cfg(windows)]
         Cmd::Startup { state } => {
             if matches!(state, OnOff::On) && !c.state.settings.agent {
                 c.state.settings.agent = true;
@@ -1038,7 +1066,9 @@ fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+        #[cfg(windows)]
         Cmd::Scope { .. } => unreachable!("handled before device enumeration"),
+        #[cfg(windows)]
         Cmd::Agent { action } => {
             match action {
                 AgentArg::Start => {
@@ -1059,6 +1089,17 @@ fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+        #[cfg(not(windows))]
+        Cmd::Reload => {
+            c.commit()?;
+            let flavor = equinox::easyeffects::flavor().ok_or_else(|| anyhow!("Easy Effects is not installed"))?;
+            equinox::easyeffects::load_wait(flavor, &equinox::easyeffects::current_name());
+            if let Some(mic) = equinox::easyeffects::current_mic_name() {
+                equinox::easyeffects::load_wait(flavor, &mic);
+            }
+            c.print(|| "loaded".into(), || json!({"loaded": true}));
+            Ok(())
+        }
         Cmd::Open => {
             sys::open_app();
             Ok(())
@@ -1068,6 +1109,7 @@ fn run(cli: Cli) -> Result<()> {
             c.print(|| "applied".into(), || json!({"applied": true}));
             Ok(())
         }
+        #[cfg(windows)]
         Cmd::Update { check: _ } => {
             let current = equinox::update::current_version();
             let Some(rel) = equinox::update::check().map_err(|e| anyhow!(e))? else {
@@ -1191,12 +1233,14 @@ fn status(c: &Ctx) -> Result<()> {
                 mode_name(c.state.mode)
             );
             s += &match &apo {
+                Some(a) if cfg!(not(windows)) => format!("{} · preset '{}' {}\n", a.version, a.preset_name(), if a.hooked() { "loaded ✓" } else { "not written yet" }),
+                None if cfg!(not(windows)) => "Easy Effects not found: install com.github.wwmm.easyeffects from Flathub\n".into(),
                 Some(a) if a.hooked() => format!("Equalizer APO {} · loading equinox ✓\n", a.version),
                 Some(a) => format!("Equalizer APO {} · NOT loading equinox (run `eqx apo hook`)\n", a.version),
                 None => "Equalizer APO not installed: https://sourceforge.net/projects/equalizerapo/\n".into(),
             };
             if let Some(d) = default {
-                s += &format!("Output: {}{}\n", d.label(), if d.apo { "" } else { "  (EQ not enabled there: `eqx apo enable default`)" });
+                s += &format!("Output: {}{}\n", d.label(), if d.apo || cfg!(not(windows)) { "" } else { "  (EQ not enabled there: `eqx apo enable default`)" });
             }
             s.push('\n');
             for (name, t) in &targets {
@@ -1556,6 +1600,14 @@ fn profile_cmd(c: &mut Ctx, cmd: ProfileCmd) -> Result<()> {
             c.state.delete_profile(id);
             format!("deleted '{name}'")
         }
+        ProfileCmd::Restore => {
+            let added = c.state.restore_starter_presets();
+            if added.is_empty() {
+                "all starter profiles are already there".to_string()
+            } else {
+                format!("restored {}", added.join(", "))
+            }
+        }
     };
     c.commit()?;
     c.print(|| msg.clone(), || json!({"ok": true, "message": msg}));
@@ -1658,6 +1710,7 @@ fn autoeq_cmd(c: &mut Ctx, cmd: AutoEqCmd) -> Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn mic_cmd(c: &mut Ctx, cmd: MicCmd) -> Result<()> {
     // The microphone a subcommand is about: -d, else --mic, else the default input.
     let which = |c: &Ctx, device: Option<String>| device.or(c.mic.clone()).unwrap_or_else(|| "default".into());
@@ -1861,6 +1914,7 @@ fn mic_cmd(c: &mut Ctx, cmd: MicCmd) -> Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn find_rule(s: &State, q: &str) -> Result<usize> {
     let q = q.to_lowercase();
     s.rules
@@ -1870,6 +1924,7 @@ fn find_rule(s: &State, q: &str) -> Result<usize> {
         .ok_or_else(|| anyhow!("no rule matches '{q}'"))
 }
 
+#[cfg(windows)]
 fn rules_cmd(c: &mut Ctx, cmd: RuleCmd) -> Result<()> {
     match cmd {
         RuleCmd::List => {
@@ -1905,6 +1960,7 @@ fn rules_cmd(c: &mut Ctx, cmd: RuleCmd) -> Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn set_rule(c: &mut Ctx, rule: &str, enable: Option<bool>) -> Result<()> {
     let i = find_rule(&c.state, rule)?;
     let name = c.state.rules[i].name.clone();
@@ -1963,6 +2019,7 @@ pub fn rule_text(s: &State, devices: &[AudioDevice], r: &equinox::model::Rule) -
     format!("{when}: {what}")
 }
 
+#[cfg(windows)]
 fn apo_cmd(c: &mut Ctx, cmd: ApoCmd) -> Result<()> {
     if let ApoCmd::Install = cmd {
         if apo::detect().is_some() {
@@ -2081,6 +2138,7 @@ fn apo_cmd(c: &mut Ctx, cmd: ApoCmd) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn apo_setup_cmd(c: &mut Ctx, names: &[String], enable: bool) -> Result<()> {
     // Outputs first, then microphones ("default" is the default output; --mic picks a microphone).
     let mut ids = Vec::new();

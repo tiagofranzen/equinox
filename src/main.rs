@@ -1,7 +1,13 @@
 #![windows_subsystem = "windows"]
 
 mod gui;
+#[cfg(windows)]
 mod tray;
+#[cfg(not(windows))]
+mod tray {
+    /// No tray agent on Linux yet.
+    pub fn run() {}
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

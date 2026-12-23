@@ -168,6 +168,17 @@ pub fn effective(state: &State, ctx: &Context) -> (State, Vec<u64>) {
     (s, active)
 }
 
+/// What a chain is called: its profile and/or correction, e.g. "Warm + SoloCast".
+pub fn eq_name(state: &State, chain: &Chain) -> Option<String> {
+    let profile = chain
+        .profile
+        .and_then(|id| state.profiles.iter().find(|p| p.id == id))
+        .map(|p| p.name.trim().to_string());
+    let correction = chain.correction.as_ref().map(|c| c.name.trim().to_string());
+    let parts: Vec<String> = profile.into_iter().chain(correction).filter(|s| !s.is_empty()).collect();
+    (!parts.is_empty()).then(|| parts.join(" + "))
+}
+
 /// A chain flattened to filters, with its preamp worked out.
 #[derive(Clone, Debug, Default)]
 pub struct Resolved {
@@ -336,14 +347,28 @@ pub fn apply_effective(eff: &State, devices: &[AudioDevice], active_rules: Vec<u
         ..Default::default()
     };
     let Some(a) = apo::detect() else {
-        rep.error = Some("Equalizer APO is not installed".into());
+        rep.error = Some(if cfg!(windows) { "Equalizer APO is not installed" } else { "Easy Effects is not installed" }.into());
         return rep;
     };
     rep.hooked = a.hooked();
+    // Easy Effects takes a preset; `EQUINOX_APO_CONFIG` redirects to a plain config file everywhere.
+    #[cfg(not(windows))]
+    if !apo::redirected() {
+        match crate::easyeffects::apply(&a.config, eff) {
+            Ok(w) => rep.written = w,
+            Err(e) => rep.error = Some(format!("can't write the Easy Effects preset: {e}")),
+        }
+        if let Err(e) = crate::easyeffects::apply_mic(eff) {
+            rep.error.get_or_insert(format!("can't write the Easy Effects microphone preset: {e}"));
+        }
+        rep.hooked = a.hooked();
+        rep.apo = Some(a);
+        return rep;
+    }
     match a.write(&render(eff, devices)) {
         Ok(w) => {
             rep.written = w;
-            if std::env::var_os("EQUINOX_APO_CONFIG").is_none() {
+            if !apo::redirected() {
                 crate::effectpack::sync_name(eff);
             }
         }

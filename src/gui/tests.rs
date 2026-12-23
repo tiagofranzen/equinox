@@ -48,7 +48,9 @@ fn render_sidebar(
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h))),
                 ..Default::default()
             },
-            |ui| app.layout_with_sidebar(ui, width),
+            |ui| {
+                app.layout_with_sidebar(ui, width);
+            },
         );
         output.textures_delta.clear();
         labels.clear();
@@ -64,6 +66,7 @@ fn render_sidebar(
     labels
 }
 
+#[cfg(windows)]
 #[test]
 fn rigol_settings_show_the_saved_output_without_changing_it() {
     let (ctx, mut app) = editor();
@@ -72,12 +75,12 @@ fn rigol_settings_show_the_saved_output_without_changing_it() {
     app.st.settings.scope.enabled = true;
     app.agent = true;
     let before = app.st.clone();
-    let labels = render(&ctx, &mut app, 1240.0, 1260.0);
+    let labels = render(&ctx, &mut app, 1240.0, 1500.0);
     assert!(labels.contains_key("Send to Rigol"));
     assert!(labels.contains_key("Windows playback"));
     assert!(labels.contains_key("192.168.10.3"));
     assert_eq!(before, app.st);
-    let draw = |app: &mut App, events| render_sidebar(&ctx, app, 1240.0, 1260.0, 210.0, events);
+    let draw = |app: &mut App, events| render_sidebar(&ctx, app, 1240.0, 1500.0, 210.0, events);
     let input = draw(&mut app, click_at(labels["Input"].center()));
     assert!(input.contains_key("Windows default microphone"));
     assert_eq!(app.st.settings.scope.source, equinox::scope::Source::Input);
@@ -126,6 +129,7 @@ fn picker_keyboard_and_accessibility_report_pending_removal() {
     assert!(app.devices[0].apo && app.picker.job.is_none());
 }
 
+#[cfg(windows)]
 #[test]
 fn rigol_pause_warning_overrides_the_old_enabled_setting() {
     let (ctx, mut app) = editor();
@@ -133,7 +137,7 @@ fn rigol_pause_warning_overrides_the_old_enabled_setting() {
     app.st.settings.scope.address = Some("192.168.10.3".parse().unwrap());
     app.st.settings.scope.enabled = true;
     app.scope_paused = true;
-    let labels = render(&ctx, &mut app, 1240.0, 1260.0);
+    let labels = render(&ctx, &mut app, 1240.0, 1500.0);
     assert!(labels.keys().any(|label| label.starts_with("Rigol paused")));
     assert!(!labels.contains_key("Start tray agent"));
 }
@@ -399,6 +403,7 @@ fn late_completion_can_only_be_recovered_explicitly() {
     assert_eq!(app.st.global, before.global);
     assert_eq!(app.st.setup(original).unwrap().chain.correction.as_ref().unwrap().name, "Test");
 }
+#[cfg(windows)]
 #[test]
 fn auto_follows_windows_and_keeps_assignments_in_reach() {
     let (ctx, mut app) = editor();
@@ -459,6 +464,7 @@ fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
     vec![egui::Event::PointerMoved(pos), button(true), button(false)]
 }
 
+#[cfg(windows)]
 #[test]
 fn input_auto_switches_live_and_returns_to_the_manual_microphone() {
     let (ctx, mut app) = editor();
