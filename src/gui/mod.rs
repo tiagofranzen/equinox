@@ -1275,7 +1275,7 @@ impl App {
                 (None, _) if !cfg!(windows) => (BAD, "Easy Effects not found".to_string()),
                 (Some(a), hooked) if !cfg!(windows) => (
                     if hooked { GOOD } else { WARN },
-                    format!("{} · {}", a.version, if hooked { equinox::easyeffects::current_name() } else { "waiting for the first change".to_string() }),
+                    format!("{} · {}", a.version, if hooked { a.preset_name() } else { "waiting for the first change".to_string() }),
                 ),
                 (None, _) => (BAD, "Equalizer APO not installed".to_string()),
                 (Some(a), false) => (WARN, format!("Equalizer APO {} · not loading equinox", a.version)),

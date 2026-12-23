@@ -1233,7 +1233,7 @@ fn status(c: &Ctx) -> Result<()> {
                 mode_name(c.state.mode)
             );
             s += &match &apo {
-                Some(a) if cfg!(not(windows)) => format!("{} · preset '{}' {}\n", a.version, equinox::easyeffects::current_name(), if a.hooked() { "loaded ✓" } else { "not written yet" }),
+                Some(a) if cfg!(not(windows)) => format!("{} · preset '{}' {}\n", a.version, a.preset_name(), if a.hooked() { "loaded ✓" } else { "not written yet" }),
                 None if cfg!(not(windows)) => "Easy Effects not found: install com.github.wwmm.easyeffects from Flathub\n".into(),
                 Some(a) if a.hooked() => format!("Equalizer APO {} · loading equinox ✓\n", a.version),
                 Some(a) => format!("Equalizer APO {} · NOT loading equinox (run `eqx apo hook`)\n", a.version),

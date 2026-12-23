@@ -100,6 +100,11 @@ impl Apo {
         self.config.join("config.txt")
     }
 
+    /// Name of the file equinox writes, without its extension: the preset's name in Easy Effects.
+    pub fn preset_name(&self) -> String {
+        self.our_file().file_stem().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
     pub fn our_file(&self) -> PathBuf {
         #[cfg(not(windows))]
         if !redirected() {
