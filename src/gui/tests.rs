@@ -65,6 +65,97 @@ fn render_sidebar(
 }
 
 #[test]
+fn rigol_settings_show_the_saved_output_without_changing_it() {
+    let (ctx, mut app) = editor();
+    app.page = Page::Settings;
+    app.st.settings.scope.address = Some("192.168.10.3".parse().unwrap());
+    app.st.settings.scope.enabled = true;
+    app.agent = true;
+    let before = app.st.clone();
+    let labels = render(&ctx, &mut app, 1240.0, 1260.0);
+    assert!(labels.contains_key("Send to Rigol"));
+    assert!(labels.contains_key("Windows playback"));
+    assert!(labels.contains_key("192.168.10.3"));
+    assert_eq!(before, app.st);
+    let draw = |app: &mut App, events| render_sidebar(&ctx, app, 1240.0, 1260.0, 210.0, events);
+    let input = draw(&mut app, click_at(labels["Input"].center()));
+    assert!(input.contains_key("Windows default microphone"));
+    assert_eq!(app.st.settings.scope.source, equinox::scope::Source::Input);
+    assert!(app.st.settings.scope.enabled);
+    draw(&mut app, click_at(input["Output"].center()));
+    assert_eq!(app.st, before);
+}
+
+#[test]
+fn picker_keyboard_and_accessibility_report_pending_removal() {
+    use egui::accesskit::Toggled;
+    let (ctx, mut app) = editor();
+    ctx.enable_accesskit();
+    app.open_picker(None);
+    let mut frame = |key: Option<egui::Key>| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(980.0, 680.0))),
+                events: key
+                    .into_iter()
+                    .map(|key| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            |_| app.picker_modal(&ctx),
+        );
+        output.textures_delta.clear();
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let (id, node) = tree.nodes.iter().find(|(_, n)| n.role() == egui::Role::Switch)?;
+        Some((tree.focus == *id, node.toggled(), node.label().unwrap().to_owned()))
+    };
+    frame(None);
+    frame(None);
+    let (focused, checked, text) = frame(Some(egui::Key::Tab)).unwrap();
+    assert!(focused && checked == Some(Toggled::True));
+    assert!(text.contains("Output EQ") && text.contains("Headphones (DAC)"));
+    let (focused, checked, text) = frame(Some(egui::Key::Space)).unwrap();
+    assert!(focused && checked == Some(Toggled::False));
+    assert!(text.contains("will be removed"));
+    assert!(app.devices[0].apo && app.picker.job.is_none());
+}
+
+#[test]
+fn rigol_pause_warning_overrides_the_old_enabled_setting() {
+    let (ctx, mut app) = editor();
+    app.page = Page::Settings;
+    app.st.settings.scope.address = Some("192.168.10.3".parse().unwrap());
+    app.st.settings.scope.enabled = true;
+    app.scope_paused = true;
+    let labels = render(&ctx, &mut app, 1240.0, 1260.0);
+    assert!(labels.keys().any(|label| label.starts_with("Rigol paused")));
+    assert!(!labels.contains_key("Start tray agent"));
+}
+
+#[test]
+fn undoing_an_eq_edit_never_restarts_a_microphone_feed() {
+    let (_, mut app) = editor();
+    app.st.settings.scope.enabled = true;
+    app.st.settings.scope.source = equinox::scope::Source::Input;
+    app.st.settings.scope.address = Some("192.168.10.3".parse().unwrap());
+    app.committed = app.st.clone();
+    app.st.global.balance = 2.5;
+    app.undo();
+    app.st.settings.scope = Default::default();
+    app.redo();
+    assert_eq!(app.st.global.balance, 2.5);
+    assert_eq!(app.st.settings.scope, Default::default());
+    app.undo();
+    assert_eq!(app.st.settings.scope, Default::default());
+}
+
+#[test]
 fn editor_fits_minimum_and_desktop_windows() {
     for (w, h) in [(980.0, 680.0), (1240.0, 820.0)] {
         let (ctx, mut app) = editor();

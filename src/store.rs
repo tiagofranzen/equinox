@@ -88,6 +88,19 @@ impl Store {
 
     /// Returns true if an external edit was incorporated.
     pub fn save(&mut self, local: &mut State) -> io::Result<bool> {
+        self.save_inner(local, false)
+    }
+
+    /// A route change must save precisely the requested destination. A source
+    /// selection while paused must not re-enable the last saved feed.
+    pub fn save_scope(&mut self, local: &mut State, paused: bool, connect: bool) -> io::Result<bool> {
+        if paused && !connect {
+            local.settings.scope.enabled = false;
+        }
+        self.save_inner(local, true)
+    }
+
+    fn save_inner(&mut self, local: &mut State, explicit_route: bool) -> io::Result<bool> {
         local.sync_setups();
         local.validate().map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
         let _lock = self.lock()?;
@@ -98,6 +111,9 @@ impl Store {
         } else {
             local.clone()
         };
+        if explicit_route && next.settings.scope != local.settings.scope {
+            return Err(conflict());
+        }
         if next != disk || stamp.is_none() {
             write_atomic(&self.path, &serde_json::to_vec_pretty(&next)?)?;
             self.modified = Some(fs::metadata(&self.path)?.modified()?);
@@ -170,7 +186,19 @@ fn merge(base: &State, local: &State, disk: &State) -> io::Result<State> {
     }
     field!(bypass);
     field!(mic_bypass);
-    field!(settings);
+    // A tray source selection and a GUI preference can be saved together.
+    // Keep source, destination and enabled atomic to avoid accidentally
+    // sending microphone data to a concurrently edited address.
+    let settings = |s: &State| {
+        let mut prefs = s.settings.clone();
+        let route = std::mem::take(&mut prefs.scope);
+        (prefs, route)
+    };
+    let (b, base_scope) = settings(base);
+    let (l, local_scope) = settings(local);
+    let (d, disk_scope) = settings(disk);
+    next.settings = choose(&b, &l, &d)?;
+    next.settings.scope = choose(&base_scope, &local_scope, &disk_scope)?;
     field!(mode);
     field!(input_auto);
     field!(rules);
@@ -273,6 +301,23 @@ mod tests {
         }
         disk.delete_setup(voice);
         assert!(merge(&base, &local, &disk).is_err());
+    }
+
+    #[test]
+    fn scope_edits_merge_with_display_preferences_but_conflict_with_other_route_edits() {
+        let mut base = State::default();
+        base.settings.scope.address = Some("192.168.10.3".parse().unwrap());
+        base.settings.scope.enabled = true;
+        let mut tray = base.clone();
+        tray.settings.scope.source = crate::scope::Source::Input;
+        let mut gui = base.clone();
+        gui.settings.accent = [13, 128, 191];
+        for next in [merge(&base, &tray, &gui).unwrap(), merge(&base, &gui, &tray).unwrap()] {
+            assert_eq!(next.settings.scope, tray.settings.scope);
+            assert_eq!(next.settings.accent, gui.settings.accent);
+        }
+        gui.settings.scope.address = Some("192.168.10.4".parse().unwrap());
+        assert!(merge(&base, &tray, &gui).is_err());
     }
 
     #[test]

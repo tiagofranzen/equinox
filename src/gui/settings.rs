@@ -2,10 +2,11 @@
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Ui, vec2};
 use equinox::model::State;
+use equinox::scope::Source;
 use equinox::sys;
 
-use super::App;
 use super::theme::*;
+use super::{AgentRequest, App};
 
 impl App {
     pub(super) fn accent_picker(&mut self, ui: &mut Ui) {
@@ -33,6 +34,107 @@ impl App {
         });
     }
 
+    fn rigol_audio(&mut self, ui: &mut Ui) {
+        let address = self.st.settings.scope.address;
+        let mut enabled = self.st.settings.scope.enabled && !self.scope_paused;
+        let note = match address {
+            Some(ip) => format!("Send display data to {ip} when the scope is in Audio mode."),
+            None => "Enter the scope’s local IPv4 address to connect.".to_string(),
+        };
+        ui.add_enabled_ui(address.is_some(), |ui| {
+            if switch_row(ui, &mut enabled, self.accent, "Send to Rigol", &note) {
+                self.st.settings.scope.enabled = enabled;
+                if enabled {
+                    self.start_agent(AgentRequest::ConnectRigol);
+                } else {
+                    self.save_changes();
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Source").color(TEXT));
+            if segmented(
+                ui,
+                &mut self.st.settings.scope.source,
+                &[(Source::Output, "Output"), (Source::Input, "Input")],
+                self.accent,
+            ) {
+                ui.ctx().request_repaint();
+            }
+            let name = match self.st.settings.scope.source {
+                Source::Output => "Windows playback",
+                Source::Input => "Windows default microphone",
+            };
+            ui.label(RichText::new(name).color(TEXT).size(12.5));
+        });
+        let (hint, color) = match self.st.settings.scope.source {
+            Source::Output => (
+                "Input uses the default microphone. Display data travels unencrypted on your local network.",
+                DIM,
+            ),
+            Source::Input => (
+                "When enabled, the tray sends microphone display data unencrypted, even with this window closed.",
+                WARN,
+            ),
+        };
+        ui.label(RichText::new(hint).size(12.5).color(color));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let mut text = self
+                .scope_edit
+                .clone()
+                .unwrap_or_else(|| address.map(|ip| ip.to_string()).unwrap_or_default());
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("Scope IPv4 address")
+                    .desired_width(160.0)
+                    .char_limit(15),
+            );
+            if input.changed() {
+                self.scope_edit = Some(text.clone());
+            }
+            let parse = equinox::scope::Settings::parse(&text);
+            let can_apply = parse.is_ok() && (parse.ok() != address || !enabled);
+            let apply = ui
+                .add_enabled_ui(can_apply, |ui| primary(ui, self.accent, "Connect"))
+                .inner
+                .clicked();
+            if can_apply && (apply || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) {
+                self.st.settings.scope.address = parse.ok();
+                self.st.settings.scope.enabled = true;
+                self.scope_edit = None;
+                self.start_agent(AgentRequest::ConnectRigol);
+            }
+            if self.scope_edit.is_some() && ghost(ui, "Cancel").clicked() {
+                self.scope_edit = None;
+            }
+            if self.scope_edit.is_some()
+                && let Err(error) = parse
+            {
+                ui.label(RichText::new(error).size(12.0).color(WARN));
+            }
+        });
+
+        if self.scope_paused {
+            ui.label(
+                RichText::new("Rigol paused after a settings error. Connect to resume sending.")
+                    .size(12.5)
+                    .color(WARN),
+            );
+        } else if self.st.settings.scope.enabled && !self.agent {
+            if ghost(ui, "Start tray agent").clicked() {
+                self.start_agent(AgentRequest::Start);
+            }
+        } else if self.st.settings.scope.enabled {
+            ui.label(
+                RichText::new("Check the Rigol Audio tray menu for connection status.")
+                    .size(12.0)
+                    .color(DIM),
+            );
+        }
+    }
+
     pub fn settings_page(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(ui, |ui| super::centered(ui, 780.0, |ui| {
@@ -43,22 +145,22 @@ impl App {
             section(ui, "General", |ui| {
                 let mut on = self.autostart;
                 if switch_row(ui, &mut on, self.accent, "Start with Windows", "Runs the tray agent at sign-in. Equalizer APO keeps the EQ applied even without it.") {
-                    match sys::set_autostart(on) {
-                        Ok(()) => {
-                            self.autostart = sys::autostart_enabled();
-                            if on {
-                                self.st.settings.agent = true;
-                                sys::start_agent();
-                            }
+                    if on {
+                        self.start_agent(AgentRequest::StartWithWindows);
+                    } else {
+                        match sys::set_autostart(false) {
+                            Ok(()) => self.autostart = sys::autostart_enabled(),
+                            Err(e) => self.notify(format!("couldn't change startup: {e}"), true),
                         }
-                        Err(e) => self.notify(format!("couldn't change startup: {e}"), true),
                     }
                 }
                 let mut agent = self.st.settings.agent;
                 if switch_row(ui, &mut agent, self.accent, "Keep running in the tray", "Needed for automation rules and global hotkeys when this window is closed.") {
-                    self.st.settings.agent = agent;
                     if agent {
-                        sys::start_agent();
+                        self.start_agent(AgentRequest::Start);
+                    } else {
+                        self.st.settings.agent = false;
+                        self.save_changes();
                     }
                 }
                 let mut hk = self.st.settings.hotkeys;
@@ -97,6 +199,8 @@ impl App {
                 ui.add_space(4.0);
                 self.accent_picker(ui);
             });
+
+            section(ui, "Rigol Audio", |ui| self.rigol_audio(ui));
 
             section(ui, "Equalizer APO", |ui| match self.apo.clone() {
                 None => {

@@ -12,6 +12,16 @@ use equinox::monitor::Monitor;
 use super::App;
 use super::theme::*;
 
+// Enter on a result already generates a click. Only a search-box submission
+// may fall back to the first match (single-line edits surrender focus on Enter).
+fn correction_pick<T>(search: &egui::Response, picked: Option<T>, first: Option<T>) -> Option<T> {
+    if picked.is_none() && (search.has_focus() || search.lost_focus()) && search.ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        first
+    } else {
+        picked
+    }
+}
+
 enum Banner {
     GetApo,
     /// Not hooked and not installed on the output: both steps in one callout.
@@ -1320,6 +1330,8 @@ impl App {
                     for i in range {
                         let m = results[i];
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h - 4.0), Sense::click());
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), &m.name));
+                        focus_outline(ui, &resp, self.accent);
                         if resp.hovered() {
                             ui.painter().rect_filled(rect, 8.0, RAISED);
                         }
@@ -1345,7 +1357,7 @@ impl App {
                         );
                         let resp = if m.note.is_empty() { resp } else { resp.on_hover_text(&m.note) };
                         if resp.clicked() {
-                            pick = Some(m.clone());
+                            pick = Some(m);
                         }
                     }
                 });
@@ -1356,13 +1368,8 @@ impl App {
                         .color(DIM),
                 );
             }
-            if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && !q.is_empty()
-                && let Some(m) = results.first()
-            {
-                pick = Some((*m).clone());
-            }
-            if let Some(m) = pick {
+            let first = results.first().copied().filter(|_| !q.is_empty());
+            if let Some(m) = correction_pick(&r, pick, first) {
                 let name = self.target_name(&self.target);
                 self.st.mic_mut(&mic_id, &name);
                 self.st.chain_mut(&self.target).correction = Some(m.correction());
@@ -1503,6 +1510,10 @@ impl App {
                     for i in range {
                         let e = results[i];
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h - 4.0), Sense::click());
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), format!("{} · {}", e.name, e.source_label()))
+                        });
+                        focus_outline(ui, &resp, self.accent);
                         if resp.hovered() {
                             ui.painter().rect_filled(rect, 8.0, RAISED);
                         }
@@ -1522,16 +1533,11 @@ impl App {
                             if best { self.accent } else { DIM },
                         );
                         if resp.clicked() {
-                            pick = Some(e.clone());
+                            pick = Some(e);
                         }
                     }
                 });
-            if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && let Some(e) = results.first()
-            {
-                pick = Some((*e).clone());
-            }
-            if let Some(e) = pick
+            if let Some(e) = correction_pick(&r, pick, results.first().copied()).cloned()
                 && self.aeq.fetching.is_none()
             {
                 let t = self.target.clone();
@@ -1702,4 +1708,42 @@ fn suggest_free_freq(bands: &[Band]) -> f32 {
         }
     }
     (best.exp() / 10.0).round() * 10.0
+}
+
+#[test]
+fn enter_respects_focus_in_both_correction_lists() {
+    // Both libraries use a single-line search field and clickable painted rows.
+    let press_enter = |focus: usize| {
+        let ctx = egui::Context::default();
+        let mut query = "studio".to_owned();
+        let mut selected = None;
+        for submit in [false, true] {
+            let mut input = egui::RawInput::default();
+            if submit {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                let search = ui.text_edit_singleline(&mut query);
+                let (_, first) = ui.allocate_exact_size(vec2(180.0, 36.0), Sense::click());
+                let (_, second) = ui.allocate_exact_size(vec2(180.0, 36.0), Sense::click());
+                let close = ui.button("Close");
+                if !submit {
+                    [&search, &first, &second, &close][focus].request_focus();
+                }
+                let pick = [first, second].iter().position(egui::Response::clicked);
+                selected = correction_pick(&search, pick, Some(0));
+            });
+            output.textures_delta.clear();
+        }
+        selected
+    };
+    assert_eq!(press_enter(0), Some(0));
+    assert_eq!(press_enter(2), Some(1));
+    assert_eq!(press_enter(3), None);
 }

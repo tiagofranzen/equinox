@@ -356,7 +356,10 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
                         .fill(if sel { accent } else { Color32::TRANSPARENT })
                         .corner_radius(7)
                         .min_size(vec2(0.0, 24.0));
-                    if ui.add(b).clicked() && !sel {
+                    let response = ui.add(b);
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, response.enabled(), sel, *label));
+                    focus_outline(ui, &response, accent);
+                    if response.clicked() && !sel {
                         *value = *v;
                         changed = true;
                     }

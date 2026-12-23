@@ -2,11 +2,12 @@
 //! Equalizer APO on the chosen devices (one UAC prompt) and shows whether it
 //! verifiably works, replacing Equalizer APO's Device Selector.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, channel};
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Ui, pos2, vec2};
 use equinox::apo_setup::{self, Report, SetupError};
+use equinox::devices::AudioDevice;
 use equinox::sys;
 
 use super::App;
@@ -15,8 +16,8 @@ use super::theme::*;
 #[derive(Default)]
 pub struct Picker {
     pub open: bool,
-    /// Devices the user wants EQ on.
-    pub want: HashSet<String>,
+    /// Only explicit edits. Untouched endpoints follow Windows as the list refreshes.
+    overrides: HashMap<String, bool>,
     pub show_unplugged: bool,
     pub job: Option<Receiver<Result<Report, SetupError>>>,
     /// Device labels being changed, for the progress view.
@@ -25,12 +26,45 @@ pub struct Picker {
     pub result: Option<Result<Report, String>>,
 }
 
+impl Picker {
+    fn open(&mut self, preselect: Option<String>) {
+        self.overrides.clear();
+        if let Some(id) = preselect {
+            self.overrides.insert(id, true);
+        }
+        self.result = None;
+        self.open = true;
+    }
+
+    fn desired(&self, device: &AudioDevice) -> bool {
+        self.overrides.get(&device.id).copied().unwrap_or(device.apo)
+    }
+
+    fn toggle(&mut self, device: &AudioDevice) {
+        let next = !self.desired(device);
+        if next == device.apo {
+            self.overrides.remove(&device.id);
+        } else {
+            self.overrides.insert(device.id.clone(), next);
+        }
+    }
+
+    fn changes<'a>(&self, devices: impl Iterator<Item = &'a AudioDevice>) -> (Vec<String>, Vec<String>) {
+        let (mut install, mut remove) = (Vec::new(), Vec::new());
+        for d in devices {
+            match (d.apo, self.desired(d)) {
+                (false, true) => install.push(d.id.clone()),
+                (true, false) => remove.push(d.id.clone()),
+                _ => {}
+            }
+        }
+        (install, remove)
+    }
+}
+
 impl App {
     pub fn open_picker(&mut self, preselect: Option<String>) {
-        self.picker.want = self.all_devices().filter(|d| d.apo).map(|d| d.id.clone()).collect();
-        self.picker.want.extend(preselect);
-        self.picker.result = None;
-        self.picker.open = true;
+        self.picker.open(preselect);
     }
 
     /// Install/remove Equalizer APO on devices in an elevated helper.
@@ -208,9 +242,14 @@ impl App {
                                     DIM,
                                 );
                             }
-                            let on = self.picker.want.contains(&d.id);
-                            let h = 64.0;
-                            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+                            // Keep focus on the same endpoint across hot-plug and reordering.
+                            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 64.0));
+                            let mut resp = ui.interact(rect, ui.scope_id().with(("apo-device", &d.id)), Sense::click());
+                            if resp.clicked() {
+                                self.picker.toggle(d);
+                                resp.mark_changed();
+                            }
+                            let on = self.picker.desired(d);
                             let p = ui.painter();
                             if resp.hovered() {
                                 p.rect_filled(rect, 0.0, Color32::from_rgb(20, 20, 23));
@@ -287,13 +326,12 @@ impl App {
                                 7.0,
                                 if on { Color32::BLACK } else { Color32::from_gray(170) },
                             );
-                            if resp.clicked() {
-                                if on {
-                                    self.picker.want.remove(&d.id);
-                                } else {
-                                    self.picker.want.insert(d.id.clone());
-                                }
-                            }
+                            resp.widget_info(|| {
+                                let kind = if d.capture { "Input" } else { "Output" };
+                                let name = format!("{kind} EQ · {} · {}", d.label(), if label.is_empty() { "Off" } else { label });
+                                egui::WidgetInfo::selected(egui::Role::Switch, resp.enabled(), on, name)
+                            });
+                            focus_outline(ui, &resp, self.accent);
                         }
                         if shown.is_empty() {
                             ui.add_space(20.0);
@@ -313,20 +351,11 @@ impl App {
             }
         }
 
-        let install: Vec<String> = self
-            .all_devices()
-            .filter(|d| !d.apo && self.picker.want.contains(&d.id))
-            .map(|d| d.id.clone())
-            .collect();
-        let remove: Vec<String> = self
-            .all_devices()
-            .filter(|d| d.apo && !self.picker.want.contains(&d.id))
-            .map(|d| d.id.clone())
-            .collect();
+        let (install, remove) = self.picker.changes(self.all_devices());
         let n = install.len() + remove.len();
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            if flat(ui, RichText::new("Equalizer APO Device Selector").size(11.5).color(FAINT))
+            if flat(ui, RichText::new("Equalizer APO Device Selector").size(12.5).color(DIM))
                 .on_hover_text("The original tool, with troubleshooting options")
                 .clicked()
                 && let Some(a) = &self.apo
@@ -467,4 +496,37 @@ impl App {
             }
         });
     }
+}
+
+#[test]
+fn picker_only_changes_explicit_choices_across_device_refreshes() {
+    let device = |id: &str, apo: bool| AudioDevice {
+        id: id.into(),
+        name: "Speakers".into(),
+        interface: "USB".into(),
+        active: true,
+        form: equinox::devices::Form::Speakers,
+        apo,
+        default: false,
+        capture: false,
+    };
+    let mut picker = Picker::default();
+    let mut endpoints = vec![device("new", false), device("old", true), device("untouched", true)];
+    picker.open(Some("new".into()));
+    picker.toggle(&endpoints[1]);
+    // Another program disables one endpoint and a configured device appears.
+    endpoints[2].apo = false;
+    endpoints.insert(0, device("plugged", true));
+    assert_eq!(picker.changes(endpoints.iter()), (vec!["new".into()], vec!["old".into()]));
+    // Undo an edit, then let Windows change that endpoint externally.
+    picker.toggle(&endpoints[2]);
+    endpoints[2].apo = false;
+    endpoints[1].apo = true;
+    assert_eq!(picker.changes(endpoints.iter()), (vec![], vec![]));
+    // A vanished endpoint cannot be submitted, and reopening resets preselection.
+    picker.open(Some("missing".into()));
+    assert_eq!(picker.changes(endpoints.iter()), (vec![], vec![]));
+    picker.open(None);
+    endpoints.push(device("missing", false));
+    assert_eq!(picker.changes(endpoints.iter()), (vec![], vec![]));
 }

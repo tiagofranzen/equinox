@@ -55,6 +55,73 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn scope_uses_the_tray_without_changing_eq() {
+    let f = Fixture::new();
+    assert_eq!(f.json(&["scope"])["enabled"], false);
+    assert_eq!(f.json(&["scope"])["source"], "output");
+    f.run(&["scope", "on"], false);
+    f.run(&["scope", "bad-address"], false);
+    f.json(&["setup", "new", "Studio"]);
+    let (_, before) = f.snapshot();
+    let config = f.json(&["scope", "192.168.10.3"]);
+    assert_eq!(config["enabled"], true);
+    assert_eq!(config["address"], "192.168.10.3");
+    let input = f.json(&["scope", "input"]);
+    assert_eq!(input["enabled"], true);
+    assert_eq!(input["address"], config["address"]);
+    assert_eq!(f.json(&["scope"])["source"], "input");
+    assert_eq!(f.json(&["scope", "off"])["enabled"], false);
+    assert_eq!(f.json(&["scope", "output"])["enabled"], false);
+    assert_eq!(f.json(&["scope", "on"])["address"], "192.168.10.3");
+    assert_eq!(f.json(&["scope"])["source"], "output");
+    assert_eq!(f.snapshot().1, before);
+}
+
+#[test]
+fn failed_scope_off_survives_restart_and_unrelated_edits() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let f = Fixture::new();
+    f.json(&["scope", "192.168.10.3"]);
+    f.json(&["scope", "input"]);
+    let state = f.0.join("state.json");
+    let old = fs::read(&state).unwrap();
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .open(&state)
+        .unwrap();
+    f.run(&["scope", "off"], false);
+    drop(reader);
+    assert_eq!(fs::read(&state).unwrap(), old);
+    f.json(&["setup", "new", "Studio"]);
+    let status = f.json(&["scope"]);
+    assert_eq!(status["paused"], true);
+    assert_eq!(status["enabled"], false);
+    assert_eq!(f.json(&["scope", "output"])["enabled"], false);
+    assert_eq!(f.json(&["scope", "on"])["enabled"], true);
+    assert!(!f.0.join("rigol.paused").exists());
+    fs::write(&state, b"{").unwrap();
+    f.run(&["scope", "off"], false);
+    assert!(f.0.join("rigol.paused").exists());
+    assert_eq!(fs::read(&state).unwrap(), b"{");
+}
+
+#[test]
+fn choosing_microphone_source_does_not_restart_a_disabled_agent() {
+    let f = Fixture::new();
+    f.json(&["scope", "192.168.10.3"]);
+    let path = f.0.join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["settings"]["agent"] = false.into();
+    fs::write(&path, state.to_string()).unwrap();
+    f.json(&["scope", "input"]);
+    let new_state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(new_state["settings"]["agent"], false);
+    assert_eq!(new_state["settings"]["scope"]["source"], "input");
+}
+
+#[test]
 fn inspection_and_invalid_edits_leave_files_intact() {
     let f = Fixture::new();
     f.json(&["band", "list"]);

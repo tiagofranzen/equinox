@@ -42,6 +42,13 @@ pub enum Page {
     Settings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentRequest {
+    Start,
+    StartWithWindows,
+    ConnectRigol,
+}
+
 /// AutoEq browser state. At startup the saved index is shown at once and the
 /// current one replaces it as soon as the server answers.
 #[derive(Default)]
@@ -207,6 +214,9 @@ pub struct App {
     pub freqs: Vec<f32>,
     /// Setup being renamed in the side bar: (id, text).
     pub setup_rename: Option<(u64, String)>,
+    scope_edit: Option<String>,
+    scope_control: Option<equinox::scope::Control>,
+    scope_paused: bool,
     pub autostart: bool,
     pub agent: bool,
     pub accent: Color32,
@@ -336,6 +346,9 @@ impl App {
             spec_time: Instant::now(),
             freqs: equinox::dsp::log_freqs(360, equinox::dsp::F_MIN, equinox::dsp::F_MAX),
             setup_rename: None,
+            scope_edit: None,
+            scope_control: None,
+            scope_paused: false,
             autostart: false,
             agent: false,
             accent,
@@ -361,6 +374,7 @@ impl App {
         app.rule_ctx = engine::Context::capture(&app.st, &app.devices);
         app.autostart = sys::autostart_enabled();
         app.agent = sys::agent_running();
+        app.refresh_scope_pause();
         app.mics = devices::list_capture();
         app.mlib.lib = Arc::new(miclib::cached());
         app.refresh_apo();
@@ -391,8 +405,8 @@ impl App {
                 app.notify(format!("couldn't update the installed copy: {e}"), true);
             }
         }
-        if app.st.settings.agent {
-            sys::start_agent();
+        if app.st.settings.agent && app.save_error.is_none() {
+            app.launch_agent();
         }
         update::cleanup();
         // Not for development builds, nor for test copies unless they rehearse an update.
@@ -537,9 +551,68 @@ impl App {
         self.push();
     }
 
+    fn refresh_scope_pause(&mut self) {
+        // Keep the stop signal alive even if the tray restarts and the settings
+        // directory is read-only. The paused marker covers a full app restart.
+        if self.scope_control.is_none() {
+            self.scope_control = equinox::scope::Control::open().ok();
+        }
+        self.scope_paused = self.scope_control.as_ref().is_some_and(|control| control.paused());
+    }
+
+    fn launch_agent(&mut self) {
+        if let Err(e) = sys::start_agent() {
+            self.notify(format!("Couldn't start the tray agent. {e}"), true);
+        }
+    }
+
+    fn start_agent(&mut self, request: AgentRequest) {
+        self.st.settings.agent = true;
+        // A newly spawned agent reads state.json on its first tick.
+        self.save_settings(request == AgentRequest::ConnectRigol);
+        if self.save_error.is_some() {
+            self.st.settings.agent = self.store.saved().settings.agent;
+            return;
+        }
+        if request == AgentRequest::StartWithWindows {
+            if let Err(e) = sys::set_autostart(true) {
+                self.notify(format!("Couldn't enable startup. {e}"), true);
+            }
+            self.autostart = sys::autostart_enabled();
+        }
+        self.launch_agent();
+    }
+
     fn save_changes(&mut self) {
+        self.save_settings(false);
+    }
+
+    fn save_settings(&mut self, connect: bool) {
         self.save_due = None;
-        match self.store.save(&mut self.st) {
+        let scope_edit = connect || self.st.settings.scope != self.store.saved().settings.scope;
+        let saved = if scope_edit {
+            self.refresh_scope_pause();
+            let result = self
+                .scope_control
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("Cannot confirm Rigol stopped. Quit the tray and retry."))
+                .and_then(|control| control.change(|paused| self.store.save_scope(&mut self.st, paused, connect)));
+            self.refresh_scope_pause();
+            if result.is_err() {
+                if self.scope_paused {
+                    // Retry or an unrelated edit must not re-enable a failed connection.
+                    self.st.settings.scope.enabled = false;
+                } else {
+                    // No acknowledgement from the gate. Don't show a false Off.
+                    self.st.settings.scope.clone_from(&self.store.saved().settings.scope);
+                }
+            }
+            self.applied.settings.scope.clone_from(&self.st.settings.scope);
+            result
+        } else {
+            self.store.save(&mut self.st)
+        };
+        match saved {
             Ok(merged) => {
                 self.save_error = None;
                 if merged {
@@ -734,6 +807,11 @@ impl App {
         let now = Instant::now();
         let pointer_down = ctx.input(|i| i.pointer.any_down());
 
+        // Apply source and pause changes promptly, independently of EQ drag
+        // debounce. The tray reads this setting, Equalizer APO doesn't.
+        if self.st.settings.scope != self.applied.settings.scope {
+            self.save_changes();
+        }
         if self.st != self.applied {
             for (links, devices) in [(&mut self.st.auto_outputs, &self.devices), (&mut self.st.auto_inputs, &self.mics)] {
                 for link in links.iter_mut().filter(|l| l.name.is_empty()) {
@@ -760,6 +838,9 @@ impl App {
         if self.save_due.is_some_and(|due| now >= due) && !pointer_down {
             self.save_changes();
         }
+        // Network destinations and microphone sharing are explicit choices.
+        // Never undo them as a side effect of restoring a sound.
+        self.committed.settings.scope.clone_from(&self.st.settings.scope);
         // One undo step per settled edit (a whole drag is one step).
         if self.st != self.committed && !pointer_down && now.duration_since(self.last_change) > Duration::from_millis(350) {
             self.undo.push(std::mem::replace(&mut self.committed, self.st.clone()));
@@ -772,6 +853,9 @@ impl App {
         // Changes from eqx / the tray agent.
         if now.duration_since(self.last_poll) > Duration::from_millis(500) {
             self.last_poll = now;
+            if self.page == Page::Settings {
+                self.refresh_scope_pause();
+            }
             if self.store.changed()
                 && self.save_due.is_none()
                 && self.save_error.is_none()
@@ -892,10 +976,12 @@ impl App {
     }
 
     pub fn undo(&mut self) {
+        self.committed.settings.scope.clone_from(&self.st.settings.scope);
         if self.st != self.committed {
             self.undo.push(std::mem::replace(&mut self.committed, self.st.clone()));
         }
-        if let Some(prev) = self.undo.pop() {
+        if let Some(mut prev) = self.undo.pop() {
+            prev.settings.scope.clone_from(&self.st.settings.scope);
             self.redo.push(std::mem::replace(&mut self.st, prev.clone()));
             self.committed = prev;
             self.sel_band = None;
@@ -904,7 +990,8 @@ impl App {
     }
 
     pub fn redo(&mut self) {
-        if let Some(next) = self.redo.pop() {
+        if let Some(mut next) = self.redo.pop() {
+            next.settings.scope.clone_from(&self.st.settings.scope);
             self.undo.push(std::mem::replace(&mut self.st, next.clone()));
             self.committed = next;
             self.sel_band = None;

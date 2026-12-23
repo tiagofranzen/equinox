@@ -355,6 +355,8 @@ pub struct Settings {
     /// Bypass keeps the preamp, so A/B compares EQ rather than loudness.
     pub level_matched_bypass: bool,
     pub analyzer: bool,
+    /// Optional Rigol audio display, owned by the tray agent.
+    pub scope: crate::scope::Settings,
     pub band_curves: bool,
     /// Extra safety margin on top of the auto preamp, dB.
     pub headroom: f32,
@@ -378,6 +380,7 @@ impl Default for Settings {
             hotkeys: true,
             level_matched_bypass: true,
             analyzer: true,
+            scope: Default::default(),
             band_curves: true,
             headroom: 0.0,
             accent: [125, 249, 255],

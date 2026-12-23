@@ -133,13 +133,49 @@ fn write_if_changed(path: &Path, text: &str) -> std::io::Result<bool> {
     if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
         return Ok(false);
     }
-    std::fs::write(path, text)?;
+    // APO watches this file while we edit. Keep the last complete EQ if
+    // writing the replacement or renaming it over the live file fails.
+    crate::model::write_atomic(path, text.as_bytes())?;
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_replacement_preserves_the_last_complete_eq() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = std::env::temp_dir().join(format!(
+            "equinox-apo-replace-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(OUR_FILE);
+        let original = "Preamp: -3 dB\n";
+        let next = "Preamp: -8 dB\n";
+        assert!(write_if_changed(&path, original).unwrap());
+
+        // Allow direct writes but deny deletion/rename, like a Windows reader
+        // without FILE_SHARE_DELETE. An in-place fallback would lose the EQ.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&path)
+            .unwrap();
+        assert!(!write_if_changed(&path, original).unwrap());
+        assert!(write_if_changed(&path, next).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        drop(reader);
+        assert!(write_if_changed(&path, next).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), next);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn take_control_and_release_round_trip() {

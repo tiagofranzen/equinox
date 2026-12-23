@@ -31,6 +31,8 @@ fn finite(raw: &str) -> Result<f32, String> {
 const EXAMPLES: &str = "\
 EXAMPLES
   eqx status                         what's applied where
+  eqx scope output                   show Windows playback on the Rigol
+  eqx scope input                    show the default microphone on the Rigol
   eqx setup new Studio               save this sound as a setup
   eqx setup use Studio               switch to a complete setup
   eqx use \"bass boost\"               switch profile (current device, or everywhere)
@@ -209,6 +211,9 @@ enum Cmd {
     },
     /// Start the tray agent at sign-in.
     Startup { state: OnOff },
+    /// Rigol Audio. Select output or input (default microphone), connect by local IPv4, or use on/off.
+    /// Omit the argument to see the current source, destination and tray state.
+    Scope { target: Option<String> },
     /// The background tray agent (rules, hotkeys).
     Agent { action: AgentArg },
     /// Open the equinox window.
@@ -652,7 +657,76 @@ impl Ctx {
     }
 }
 
+fn scope_command(target: Option<&str>, json: bool) -> Result<()> {
+    use equinox::scope::{Control, Settings, Source};
+    let control = Control::open()?;
+    let scope = if let Some(target) = target {
+        let address = match target {
+            "input" | "output" | "off" | "on" => None,
+            ip => Some(Settings::parse(ip).map_err(|e| anyhow!(e))?),
+        };
+        let connect = address.is_some() || target == "on";
+        if target == "on" && Store::open()?.saved().settings.scope.address.is_none() {
+            bail!("Set the scope address first with eqx scope <IPv4>");
+        }
+        // Stop the previous route before even reading state.json. A malformed
+        // file must never prevent an emergency 'scope off'.
+        let scope = control.change(|paused| {
+            let mut store = Store::open()?;
+            let mut state = store.saved().clone();
+            let s = &mut state.settings;
+            match target {
+                "input" => s.scope.source = Source::Input,
+                "output" => s.scope.source = Source::Output,
+                "off" => s.scope.enabled = false,
+                _ => {
+                    s.scope.address = address.or(s.scope.address);
+                    if s.scope.address.is_none() {
+                        return Err(std::io::Error::other("Set the scope address first with eqx scope <IPv4>"));
+                    }
+                    s.scope.enabled = true;
+                    s.agent = true;
+                }
+            }
+            store.save_scope(&mut state, paused, connect)?;
+            Ok(state.settings.scope)
+        })?;
+        // Picking a source must never start a stopped tray on its own.
+        if connect && std::env::var_os("EQUINOX_HOME").is_none() {
+            sys::start_agent().context("starting the tray agent")?;
+        }
+        scope
+    } else {
+        Store::open()?.saved().settings.scope.clone()
+    };
+    let agent = sys::agent_running();
+    let paused = control.paused();
+    let enabled = scope.enabled && !paused;
+    if json {
+        let status = json!({"address":scope.address, "enabled":enabled, "source":scope.source, "agent":agent, "paused":paused});
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        println!(
+            "Rigol Audio {} · {} · {} · tray {}",
+            if paused {
+                "paused · settings error"
+            } else if enabled {
+                "on"
+            } else {
+                "off"
+            },
+            scope.source.label(),
+            scope.address.map(|ip| ip.to_string()).unwrap_or_else(|| "no address".into()),
+            if agent { "running" } else { "stopped" }
+        );
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<()> {
+    if let Some(Cmd::Scope { target }) = &cli.cmd {
+        return scope_command(target.as_deref(), cli.json);
+    }
     let store = Store::open()?;
     let mut c = Ctx {
         state: store.saved().clone(),
@@ -950,9 +1024,13 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Rules { cmd } => rules_cmd(&mut c, cmd.unwrap_or(RuleCmd::List)),
         Cmd::Apo { cmd } => apo_cmd(&mut c, cmd),
         Cmd::Startup { state } => {
+            if matches!(state, OnOff::On) && !c.state.settings.agent {
+                c.state.settings.agent = true;
+                c.store.save(&mut c.state)?;
+            }
             sys::set_autostart(matches!(state, OnOff::On)).context("updating the Run key")?;
             if matches!(state, OnOff::On) {
-                sys::start_agent();
+                sys::start_agent().context("starting the tray agent")?;
             }
             c.print(
                 || format!("start at sign-in: {}", if sys::autostart_enabled() { "on" } else { "off" }),
@@ -960,6 +1038,7 @@ fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+        Cmd::Scope { .. } => unreachable!("handled before device enumeration"),
         Cmd::Agent { action } => {
             match action {
                 AgentArg::Start => {
@@ -967,7 +1046,7 @@ fn run(cli: Cli) -> Result<()> {
                         c.state.settings.agent = true;
                         c.store.save(&mut c.state)?;
                     }
-                    sys::start_agent();
+                    sys::start_agent().context("starting the tray agent")?;
                     std::thread::sleep(std::time::Duration::from_millis(600));
                 }
                 AgentArg::Stop => sys::stop_agent(),

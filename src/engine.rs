@@ -54,8 +54,35 @@ pub fn rule_active(rule: &Rule, ctx: &Context) -> bool {
     }
 }
 
+/// Keep broken rules editable, but never report or apply an unusable action.
+/// Older templates could reference a private output profile, which remains
+/// valid as long as it exists.
+pub fn action_issue(state: &State, action: &Action) -> Option<&'static str> {
+    let target = match action {
+        Action::UseSetup { setup, target } => {
+            if state.setup(*setup).is_none_or(|s| s.mic) {
+                return Some("Choose an output setup or change the action.");
+            }
+            target
+        }
+        Action::UseProfile { profile, target } => {
+            if state.profile(*profile).is_none_or(|p| p.mic) {
+                return Some("Choose an output profile or change the action.");
+            }
+            target
+        }
+        Action::Strength { target, .. } => target,
+        Action::Bypass { .. } => return None,
+    };
+    match target {
+        Target::Mic(_) => Some("Select an output. Rules cannot target microphones."),
+        Target::Device(id) if id.trim().is_empty() => Some("Select an output for this action."),
+        _ => None,
+    }
+}
+
 fn applies(state: &State, rule: &Rule, ctx: &Context) -> bool {
-    if !rule.enabled || !rule_active(rule, ctx) {
+    if !rule.enabled || !rule_active(rule, ctx) || action_issue(state, &rule.action).is_some() {
         return false;
     }
     if state.mode == Mode::Auto && ctx.default_device.is_none() {
@@ -472,6 +499,75 @@ mod tests {
         let text = render(&s, &[dev("{abc}")]);
         assert!(!text.contains("Filter:"));
         assert!(text.contains("Preamp:"), "level-matched bypass keeps preamp: {text}");
+    }
+
+    #[test]
+    fn invalid_actions_are_inactive_until_repaired() {
+        let mut state = State::default();
+        let mic = Target::Mic("mic".into());
+        let mic_setup = state.add_setup(&mic, "Voice");
+        let mic_profile = state.profiles_for(true).next().unwrap().id;
+        let target = Target::Global;
+        let profile = state.profiles_for(false).next().unwrap().id;
+        let deleted = state.add_setup(&target, "Deleted");
+        state.delete_setup(deleted);
+        let id = state.new_id();
+        let ctx = Context::default();
+        for action in [
+            Action::UseSetup {
+                target: target.clone(),
+                setup: 0,
+            },
+            Action::UseSetup {
+                target: target.clone(),
+                setup: deleted,
+            },
+            Action::UseSetup {
+                target: target.clone(),
+                setup: mic_setup,
+            },
+            Action::UseProfile {
+                target: target.clone(),
+                profile: 0,
+            },
+            Action::UseProfile {
+                target: target.clone(),
+                profile: mic_profile,
+            },
+            Action::UseProfile {
+                target: mic.clone(),
+                profile,
+            },
+            Action::Strength {
+                target: Target::Device(String::new()),
+                value: 0.1,
+            },
+            Action::Strength {
+                target: mic.clone(),
+                value: 0.2,
+            },
+        ] {
+            state.rules = vec![Rule {
+                id,
+                name: "Needs repair".into(),
+                enabled: true,
+                trigger: Trigger::TimeRange {
+                    start: "22:00".into(),
+                    end: "07:00".into(),
+                },
+                action,
+            }];
+            assert!(rule_active(&state.rules[0], &ctx));
+            let (eff, active) = effective(&state, &ctx);
+            assert_eq!(eff, state);
+            assert!(active.is_empty());
+            assert_eq!(active_rules(&state, &ctx), active);
+        }
+        state.rules[0].action = Action::UseProfile { target, profile };
+        let (eff, active) = effective(&state, &ctx);
+        assert_eq!(eff.global.profile, Some(profile));
+        assert_eq!(active, vec![id]);
+        assert_eq!(active_rules(&state, &ctx), active);
     }
 
     #[test]

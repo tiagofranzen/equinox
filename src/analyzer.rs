@@ -45,6 +45,16 @@ pub struct Analyzer {
 
 impl Analyzer {
     pub fn start(source: Source) -> Analyzer {
+        let analyzer = Self::new(source);
+        let (r, s, src) = (analyzer.ring.clone(), analyzer.stop.clone(), analyzer.source.clone());
+        std::thread::Builder::new()
+            .name("analyzer".into())
+            .spawn(move || capture_loop(src, r, s))
+            .ok();
+        analyzer
+    }
+
+    fn new(source: Source) -> Self {
         let ring = Arc::new(Mutex::new(Ring {
             buf: vec![0.0; N],
             pos: 0,
@@ -52,11 +62,6 @@ impl Analyzer {
             last: Instant::now(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
-        let (r, s, src) = (ring.clone(), stop.clone(), source.clone());
-        std::thread::Builder::new()
-            .name("analyzer".into())
-            .spawn(move || capture_loop(src, r, s))
-            .ok();
         let window = (0..N)
             .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / N as f32).cos())
             .collect();
@@ -94,6 +99,12 @@ impl Analyzer {
         let mag = |k: usize| (self.re[k] * self.re[k] + self.im[k] * self.im[k]).sqrt() * norm;
         let mut out = Vec::with_capacity(freqs.len());
         for (i, &f) in freqs.iter().enumerate() {
+            // The graph extends to 20 kHz even for voice-rate microphones.
+            // Keep the graph's indexing, but never extrapolate past Nyquist.
+            if !f.is_finite() || f <= 0.0 || f >= rate * 0.5 {
+                out.push(-120.0);
+                continue;
+            }
             // Each display point covers half-way to its neighbours.
             let lo = if i == 0 { f } else { (f * freqs[i - 1]).sqrt() };
             let hi = if i + 1 == freqs.len() { f } else { (f * freqs[i + 1]).sqrt() };
@@ -105,7 +116,7 @@ impl Analyzer {
                 // Below bin resolution: interpolate.
                 let x = f / bin_hz;
                 let k = (x.floor() as usize).clamp(1, N / 2 - 2);
-                let t = x - k as f32;
+                let t = (x - k as f32).clamp(0.0, 1.0);
                 mag(k) * (1.0 - t) + mag(k + 1) * t
             } else {
                 (k0..=k1).map(mag).fold(0.0, f32::max)
@@ -240,6 +251,37 @@ pub(crate) fn fft(re: &mut [f32], im: &mut [f32]) {
 
 #[cfg(test)]
 mod tests {
+    use super::{Analyzer, N, Source};
+
+    #[test]
+    fn spectrum_hides_frequencies_outside_the_capture_band() {
+        for rate in [8_000, 16_000, 32_000, 48_000, 96_000] {
+            // Supply a local 1 kHz tone and energy in the last positive FFT bin.
+            let mut analyzer = Analyzer::new(Source::Output);
+            {
+                let mut ring = analyzer.ring.lock().unwrap();
+                ring.rate = rate;
+                for (i, sample) in ring.buf.iter_mut().enumerate() {
+                    let phase = std::f64::consts::TAU * i as f64;
+                    let tone = (phase * 1000.0 / rate as f64).sin();
+                    let edge = (phase * (N / 2 - 1) as f64 / N as f64).sin();
+                    *sample = (0.5 * (tone + edge)) as f32;
+                }
+                ring.last = std::time::Instant::now();
+            }
+            let freqs = [1000.0, 4000.0, 8000.0, 16_000.0, 20_000.0];
+            let levels = analyzer.spectrum(&freqs).unwrap();
+            assert_eq!(levels.len(), freqs.len());
+            assert!((-8.0..-5.0).contains(&levels[0]), "rate {rate}: {levels:?}");
+            for (f, db) in freqs.into_iter().zip(levels) {
+                assert!(db.is_finite());
+                if f >= rate as f32 * 0.5 {
+                    assert_eq!(db, -120.0, "rate {rate}, frequency {f}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn fft_finds_sine() {
         let n = 1024;

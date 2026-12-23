@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use equinox::devices::{self, AudioDevice};
 use equinox::engine;
 use equinox::model::{Mode, State, Target};
+use equinox::scope::{self, Source};
 use equinox::sys;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -25,6 +26,56 @@ const HK_TOGGLE: i32 = 1;
 const HK_NEXT: i32 = 2;
 const HK_PREV: i32 = 3;
 
+struct ScopeMenu {
+    menu: Submenu,
+    enabled: CheckMenuItem,
+    output: CheckMenuItem,
+    input: CheckMenuItem,
+    status: &'static str,
+}
+
+impl ScopeMenu {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let menu = Submenu::new("Rigol Audio", true);
+        let enabled = CheckMenuItem::new("Send to Rigol", false, false, None);
+        let output = CheckMenuItem::new("Output · Windows playback", true, false, None);
+        let input = CheckMenuItem::new("Input · Windows default microphone", true, false, None);
+        menu.append(&enabled)?;
+        menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&output)?;
+        menu.append(&input)?;
+        Ok(Self {
+            menu,
+            enabled,
+            output,
+            input,
+            status: "",
+        })
+    }
+
+    fn select(&self, id: &MenuId, settings: &mut scope::Settings) -> bool {
+        if id == self.enabled.id() {
+            settings.enabled = self.enabled.is_checked();
+        } else if id == self.output.id() {
+            settings.source = Source::Output;
+        } else if id == self.input.id() {
+            settings.source = Source::Input;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn refresh(&mut self, settings: &scope::Settings, status: &'static str) {
+        self.status = status;
+        self.enabled.set_enabled(settings.address.is_some());
+        self.enabled.set_checked(settings.enabled);
+        self.output.set_checked(settings.source == Source::Output);
+        self.input.set_checked(settings.source == Source::Input);
+        self.menu.set_text(format!("Rigol Audio · {} · {status}", settings.source.label()));
+    }
+}
+
 struct Agent {
     st: State,
     store: Store,
@@ -39,6 +90,9 @@ struct Agent {
     setups: Submenu,
     setup_items: Vec<(MenuId, u64, CheckMenuItem)>,
     setup_sig: Vec<(u64, String)>,
+    scope: scope::Sender,
+    scope_control: scope::Control,
+    scope_menu: ScopeMenu,
     startup: CheckMenuItem,
     quit: MenuItem,
     hotkeys: bool,
@@ -85,7 +139,7 @@ pub fn run() {
                 return;
             }
         }
-        if last_tick.elapsed() >= Duration::from_millis(1000) {
+        if last_tick.elapsed() >= Duration::from_millis(1000) || agent.scope_control.needs_reload() {
             last_tick = Instant::now();
             if !agent.tick() {
                 agent.unregister_hotkeys();
@@ -118,6 +172,7 @@ fn icon(tint: [u8; 3]) -> Icon {
 
 impl Agent {
     fn new() -> Result<Agent, Box<dyn std::error::Error>> {
+        let scope_control = scope::Control::open()?;
         let store = Store::open()?;
         let st = store.saved().clone();
         let menu = Menu::new();
@@ -131,6 +186,8 @@ impl Agent {
         menu.append(&enabled)?;
         menu.append(&setups)?;
         menu.append(&PredefinedMenuItem::separator())?;
+        let scope_menu = ScopeMenu::new()?;
+        menu.append(&scope_menu.menu)?;
         menu.append(&startup)?;
         menu.append(&quit)?;
         let tray = TrayIconBuilder::new()
@@ -152,6 +209,9 @@ impl Agent {
             setups,
             setup_items: Vec::new(),
             setup_sig: Vec::new(),
+            scope: Default::default(),
+            scope_control,
+            scope_menu,
             startup,
             quit,
             hotkeys: false,
@@ -210,11 +270,43 @@ impl Agent {
         self.sync_ui(&eff);
     }
 
+    fn pause_scope(&mut self) {
+        // Never keep sending from the last good route if we can't verify it.
+        self.scope = scope::Sender::default();
+        self.scope_menu.refresh(&self.st.settings.scope, "Paused · settings error");
+        self.scope_menu.menu.set_enabled(false);
+    }
+
+    fn sync_scope(&mut self, changed: bool) {
+        if self.scope_control.paused() {
+            self.scope = scope::Sender::default();
+            let mut off = self.st.settings.scope.clone();
+            off.enabled = false;
+            self.scope_menu.refresh(&off, "Paused · retry in Settings");
+            self.scope_menu.menu.set_enabled(true);
+            return;
+        }
+        if !changed && !self.scope_menu.menu.is_enabled() {
+            return; // Stay paused until a successful settings reload.
+        }
+        let settings = &self.st.settings.scope;
+        let status = self.scope.sync(settings);
+        if changed || status != self.scope_menu.status {
+            self.scope_menu.menu.set_enabled(true);
+            self.scope_menu.refresh(settings, status);
+        }
+    }
+
     /// Returns false when the agent should exit.
     fn tick(&mut self) -> bool {
-        let changed = self.store.changed();
+        let route_edit = self.scope_control.needs_reload();
+        if route_edit && self.scope_control.retire(&mut self.scope).is_err() {
+            return true; // Writer holds the send gate. Retry on the next message loop.
+        }
+        let changed = route_edit || self.store.changed();
         if changed {
             if let Err(e) = self.store.reload() {
+                self.pause_scope();
                 let _ = self.tray.set_tooltip(Some(format!("Equinox reload failed · {e}")));
                 return true;
             }
@@ -223,6 +315,7 @@ impl Agent {
         if !self.st.settings.agent {
             return false;
         }
+        self.sync_scope(changed);
         let devices = devices::list();
         let mics = if self.st.input_auto { devices::list_capture() } else { vec![] };
         let changed = changed || devices != self.devices || mics != self.mics;
@@ -343,6 +436,16 @@ impl Agent {
         } else if id == *self.enabled.id() {
             self.st.bypass = !self.enabled.is_checked();
             self.save_apply();
+        } else if self.scope_menu.select(&id, &mut self.st.settings.scope) {
+            let connect = id == *self.scope_menu.enabled.id() && self.st.settings.scope.enabled;
+            if let Err(e) = self
+                .scope_control
+                .change(|paused| self.store.save_scope(&mut self.st, paused, connect))
+            {
+                self.st = self.store.saved().clone();
+                self.pause_scope();
+                let _ = self.tray.set_tooltip(Some(format!("Rigol save failed · {e}")));
+            }
         } else if id == *self.startup.id() {
             let _ = sys::set_autostart(self.startup.is_checked());
             self.refresh(true);

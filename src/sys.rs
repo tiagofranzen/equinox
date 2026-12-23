@@ -160,10 +160,43 @@ pub fn open_app() {
     }
 }
 
-pub fn start_agent() {
-    if !agent_running() {
-        let _ = std::process::Command::new(crate::paths::app_exe()).arg("--tray").spawn();
+pub fn start_agent() -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::Threading::{CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
+    use windows::core::PWSTR;
+    if agent_running() {
+        return Ok(());
     }
+    let exe = crate::paths::app_exe();
+    let mut args: Vec<u16> = "\""
+        .encode_utf16()
+        .chain(exe.as_os_str().encode_wide())
+        .chain("\" --tray\0".encode_utf16())
+        .collect();
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // Disable handle inheritance entirely. Redirecting just stdio still lets
+    // the long-lived tray keep a PowerShell pipeline open after eqx exits.
+    unsafe {
+        CreateProcessW(
+            &HSTRING::from(exe.as_os_str()),
+            Some(PWSTR(args.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &startup,
+            &mut process,
+        )?;
+        let _ = CloseHandle(process.hThread);
+        let _ = CloseHandle(process.hProcess);
+    }
+    Ok(())
 }
 
 /// Run something elevated (UAC prompt), e.g. the Equalizer APO device selector.
@@ -264,7 +297,7 @@ pub fn refresh_install() -> std::io::Result<()> {
     let was_running = agent_running();
     install()?;
     if was_running {
-        start_agent();
+        start_agent()?;
     }
     Ok(())
 }

@@ -57,6 +57,24 @@ equinox   1. Run equinox.exe and click "Install" (one Windows prompt; it sets ev
 | Surgical fixes | **Advanced**: double-click the graph to add a band, drag it, scroll for Q | `eqx band add pk 3000 -2.5 2` |
 | See the curve | It's the graph | `eqx curve` |
 
+## Rigol Audio
+
+For a Rigol MHO984 running OOS Audio firmware, open **Settings → Rigol Audio**.
+Choose **Output** for Windows playback or **Input** for the Windows default microphone.
+Enter the scope’s local IPv4 address, click **Connect**, and select **Audio** on the scope.
+
+- **Output** is the default for new and existing installations. It follows the Windows multimedia playback device.
+- **Input** follows the same default microphone as **Input EQ → Auto**, even when the editor has a different device selected. Mono inputs appear on both channels.
+- The tray menu under **Rigol Audio** shows the source and connection state. Switch sources there or in Settings. **Send to Rigol** pauses or resumes the feed. A paused feed stays paused when you select a source.
+- The source is saved. When enabled, the tray can send display data with the main window closed and after sign-in if **Start with Windows** is on. The sender opens the selected device only after the scope replies and releases it when replies stop. Changing source clears the previous signal history.
+- Changing the source or address stops the old feed before saving. If saving fails, the tray pauses. Retry **Send to Rigol** or **Connect** to resume. If Equinox cannot write its pause marker, it warns you to retry before closing the app and tray.
+- Use a trusted LAN. Display data, including microphone levels and waveform envelopes in Input mode, travels unencrypted over UDP port 8779. The scope must allow this PC’s address. Digital levels do not measure amplifier or speaker output. Exclusive playback may be absent.
+
+Use `eqx scope` to inspect the configuration, `eqx scope input` or `eqx scope output` to select
+a source, `eqx scope <IPv4>` to connect, and `eqx scope off` or `eqx scope on` to pause or resume.
+Only the Equinox tray agent should send data. Remove any existing ScopeAudio startup shortcut
+when migrating. No separate sender or .NET runtime is required.
+
 ## Why this exists
 
 Windows has no built-in equalizer that covers every app. The best audio engine for one is [Equalizer APO](https://sourceforge.net/projects/equalizerapo/): it runs inside the Windows audio pipeline, costs nothing and adds no latency. Using it, though, means editing text files, juggling per-device sections in a config language, copying AutoEq profiles around by hand, and fighting its Device Selector.
