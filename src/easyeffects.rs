@@ -8,7 +8,7 @@ use std::process::Command;
 use serde_json::{Map, Value, json};
 
 use crate::engine::{self, Resolved};
-use crate::model::{Band, FilterKind, State};
+use crate::model::{Band, FilterKind, Mode, State, Target};
 
 /// Shown in Easy Effects before the name of what is applied.
 pub const BASE_NAME: &str = "Equinox";
@@ -230,7 +230,7 @@ fn json_for(kind: Kind, r: &Resolved, bypass: bool, level_matched_bypass: bool) 
 /// The preset's name in Easy Effects: "Equinox — Bass Boost + Some Headphones",
 /// so it is plain where it comes from and what it holds.
 pub fn preset_name(state: &State) -> String {
-    name_for(BASE_NAME, state.bypass, engine::eq_name(state, &state.global))
+    name_for(BASE_NAME, state.bypass, engine::eq_name(state, output_chain(state)))
 }
 
 fn name_for(base: &str, bypass: bool, eq: Option<String>) -> String {
@@ -306,12 +306,22 @@ pub fn apply(dir: &std::path::Path, state: &State) -> std::io::Result<bool> {
     write_preset(Kind::Output, dir, &preset_name(state), &render(state), &current_name())
 }
 
+/// The chain Easy Effects should put on the output: the shared one, or the
+/// default output's own when a setup is kept per device.
+fn output_chain(state: &State) -> &crate::model::Chain {
+    if state.mode == Mode::Global {
+        return &state.global;
+    }
+    crate::sys::default_output().map_or(&state.global, |id| state.chain(&Target::Device(id)))
+}
+
 /// The chain Easy Effects should put on the microphone: the default one's.
 /// Easy Effects processes a single input at a time, so only one chain can be live.
 fn mic_chain(state: &State) -> Option<(String, &crate::model::Chain)> {
     let id = crate::sys::default_input()?;
-    let entry = state.mic(&id)?;
-    Some((id, &entry.chain))
+    state.mic(&id)?;
+    let chain = state.chain(&Target::Mic(id.clone()));
+    Some((id, chain))
 }
 
 /// The microphone preset for the default input, or `None` when equinox never
@@ -339,7 +349,7 @@ pub fn apply_mic(state: &State) -> std::io::Result<bool> {
 
 /// What the whole state turns into, for the default output.
 pub fn render(state: &State) -> String {
-    preset_json(&engine::resolve(state, &state.global), state.bypass, state.settings.level_matched_bypass)
+    preset_json(&engine::resolve(state, output_chain(state)), state.bypass, state.settings.level_matched_bypass)
 }
 
 #[cfg(test)]

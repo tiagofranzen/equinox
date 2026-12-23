@@ -25,7 +25,7 @@ impl Context {
             .iter()
             .any(|r| r.enabled && matches!(r.trigger, Trigger::AppRunning { .. }));
         Context {
-            default_device: devices.iter().find(|d| d.default).map(|d| d.id.clone()),
+            default_device: crate::devices::current_output(devices).map(|d| d.id.clone()),
             processes: if needs_procs { crate::sys::processes() } else { HashSet::new() },
             minutes: crate::sys::local_minutes(),
         }
@@ -54,20 +54,115 @@ pub fn rule_active(rule: &Rule, ctx: &Context) -> bool {
     }
 }
 
+/// Keep broken rules editable, but never report or apply an unusable action.
+/// Older templates could reference a private output profile, which remains
+/// valid as long as it exists.
+pub fn action_issue(state: &State, action: &Action) -> Option<&'static str> {
+    let target = match action {
+        Action::UseSetup { setup, target } => {
+            if state.setup(*setup).is_none_or(|s| s.mic) {
+                return Some("Choose an output setup or change the action.");
+            }
+            target
+        }
+        Action::UseProfile { profile, target } => {
+            if state.profile(*profile).is_none_or(|p| p.mic) {
+                return Some("Choose an output profile or change the action.");
+            }
+            target
+        }
+        Action::Strength { target, .. } => target,
+        Action::Bypass { .. } => return None,
+    };
+    match target {
+        Target::Mic(_) => Some("Select an output. Rules cannot target microphones."),
+        Target::Device(id) if id.trim().is_empty() => Some("Select an output for this action."),
+        _ => None,
+    }
+}
+
+fn applies(state: &State, rule: &Rule, ctx: &Context) -> bool {
+    if !rule.enabled || !rule_active(rule, ctx) || action_issue(state, &rule.action).is_some() {
+        return false;
+    }
+    if state.mode == Mode::Auto && ctx.default_device.is_none() {
+        return !matches!(
+            &rule.action,
+            Action::UseSetup {
+                target: Target::Global,
+                ..
+            } | Action::UseProfile {
+                target: Target::Global,
+                ..
+            } | Action::Strength {
+                target: Target::Global,
+                ..
+            }
+        );
+    }
+    true
+}
+
 /// State with every active rule applied in order (later rules win), plus their ids.
 pub fn effective(state: &State, ctx: &Context) -> (State, Vec<u64>) {
     let mut s = state.clone();
+    // Resolve links into independent working chains before applying rules.
+    // Even if two outputs share a setup, a temporary override of one endpoint
+    // must not change its sibling or the underlying saved setup.
+    if state.mode == Mode::Auto {
+        s.mode = Mode::PerDevice;
+        s.global = Chain::FLAT;
+        s.active_setup = None;
+        s.devices.clear();
+        for link in &state.auto_outputs {
+            let d = s.device_mut(&link.id, &link.name);
+            d.follow_global = false;
+            d.chain = state.chain(&Target::Device(link.id.clone())).clone();
+            d.active_setup = link.setup;
+        }
+    }
     let mut active = Vec::new();
-    for r in state.rules.iter().filter(|r| r.enabled && rule_active(r, ctx)) {
+    for r in state.rules.iter().filter(|r| applies(state, r, ctx)) {
+        let action_target = match &r.action {
+            Action::UseSetup { target, .. } | Action::UseProfile { target, .. } | Action::Strength { target, .. } => Some(target),
+            Action::Bypass { .. } => None,
+        };
+        let current;
+        let target = if state.mode == Mode::Auto && action_target == Some(&Target::Global) {
+            let Some(id) = &ctx.default_device else {
+                continue;
+            };
+            current = Target::Device(id.clone());
+            &current
+        } else {
+            action_target.unwrap_or(&Target::Global)
+        };
+        if state.mode == Mode::Auto
+            && let Target::Device(id) = target
+        {
+            s.device_mut(id, "").follow_global = false;
+        }
         active.push(r.id);
         match &r.action {
-            Action::UseProfile { target, profile } => {
+            Action::UseSetup { setup, .. } => {
+                if let Some(x) = s.setups.iter().find(|x| x.id == *setup && !x.mic).cloned() {
+                    *s.chain_mut(target) = x.chain;
+                    if state.mode == Mode::Auto
+                        && let Target::Device(id) = target
+                    {
+                        s.device_mut(id, "").active_setup = Some(*setup);
+                    } else {
+                        s.set_active_setup(target, Some(*setup));
+                    }
+                }
+            }
+            Action::UseProfile { profile, .. } => {
                 if s.profile(*profile).is_some() {
                     s.chain_mut(target).profile = Some(*profile);
                 }
             }
             Action::Bypass { on } => s.bypass = *on,
-            Action::Strength { target, value } => s.chain_mut(target).strength = value.clamp(0.0, 1.5),
+            Action::Strength { value, .. } => s.chain_mut(target).strength = value.clamp(0.0, 1.5),
         }
     }
     (s, active)
@@ -149,7 +244,7 @@ pub fn render(state: &State, devices: &[AudioDevice]) -> String {
     }
     match state.mode {
         Mode::Global => emit(&mut s, state, &state.global, state.bypass),
-        Mode::PerDevice => {
+        Mode::PerDevice | Mode::Auto => {
             // Devices with their own chain get a section each; the rest share one.
             let (own, follow): (Vec<&AudioDevice>, Vec<&AudioDevice>) =
                 devices.iter().partition(|d| state.owns_chain(&Target::Device(d.id.clone())));
@@ -168,7 +263,7 @@ pub fn render(state: &State, devices: &[AudioDevice]) -> String {
     let mut mics = String::new();
     for m in &state.mics {
         let mut body = String::new();
-        emit(&mut body, state, &m.chain, state.mic_bypass);
+        emit(&mut body, state, state.chain(&Target::Mic(m.id.clone())), state.mic_bypass);
         if !body.is_empty() {
             let name = if m.name.is_empty() { "Microphone" } else { &m.name };
             mics.push_str(&format!("\n# {name}\nDevice: {}\n{body}", m.id));
@@ -219,8 +314,34 @@ pub struct Report {
 }
 
 /// Evaluate rules, render and write the Equalizer APO file (only if it changed).
-pub fn apply(state: &State, #[cfg_attr(not(windows), allow(unused_variables))] devices: &[AudioDevice], ctx: &Context) -> Report {
+pub fn apply(state: &State, devices: &[AudioDevice], ctx: &Context) -> Report {
     let (eff, active_rules) = effective(state, ctx);
+    apply_effective(&eff, devices, active_rules)
+}
+
+/// Detect external changes without re-rendering every chain on an idle tick.
+pub type ConfigStamp = Option<(Option<std::time::SystemTime>, Option<std::time::SystemTime>)>;
+
+pub fn config_stamp() -> ConfigStamp {
+    let a = apo::detect()?;
+    let stamp = |path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    Some((stamp(a.main_config()), stamp(a.our_file())))
+}
+
+/// Later rules take precedence. Return both the controlling ID and the
+/// actual output bypass so every interface can label the override.
+pub fn bypass_override(state: &State, active: &[u64]) -> Option<(u64, bool)> {
+    state.rules.iter().rev().find_map(|rule| match rule.action {
+        Action::Bypass { on } if active.contains(&rule.id) => Some((rule.id, on)),
+        _ => None,
+    })
+}
+
+pub fn active_rules(state: &State, ctx: &Context) -> Vec<u64> {
+    state.rules.iter().filter(|r| applies(state, r, ctx)).map(|r| r.id).collect()
+}
+
+pub fn apply_effective(eff: &State, devices: &[AudioDevice], active_rules: Vec<u64>) -> Report {
     let mut rep = Report {
         active_rules,
         ..Default::default()
@@ -230,24 +351,28 @@ pub fn apply(state: &State, #[cfg_attr(not(windows), allow(unused_variables))] d
         return rep;
     };
     rep.hooked = a.hooked();
-    #[cfg(windows)]
-    match a.write(&render(&eff, devices)) {
-        Ok(w) => {
-            rep.written = w;
-            crate::effectpack::sync_name(&eff);
-        }
-        Err(e) => rep.error = Some(format!("can't write {}: {e}", a.our_file().display())),
-    }
+    // Easy Effects takes a preset; `EQUINOX_APO_CONFIG` redirects to a plain config file everywhere.
     #[cfg(not(windows))]
-    {
-        match crate::easyeffects::apply(&a.config, &eff) {
+    if !apo::redirected() {
+        match crate::easyeffects::apply(&a.config, eff) {
             Ok(w) => rep.written = w,
             Err(e) => rep.error = Some(format!("can't write the Easy Effects preset: {e}")),
         }
-        if let Err(e) = crate::easyeffects::apply_mic(&eff) {
+        if let Err(e) = crate::easyeffects::apply_mic(eff) {
             rep.error.get_or_insert(format!("can't write the Easy Effects microphone preset: {e}"));
         }
         rep.hooked = a.hooked();
+        rep.apo = Some(a);
+        return rep;
+    }
+    match a.write(&render(eff, devices)) {
+        Ok(w) => {
+            rep.written = w;
+            if !apo::redirected() {
+                crate::effectpack::sync_name(eff);
+            }
+        }
+        Err(e) => rep.error = Some(format!("can't write {}: {e}", a.our_file().display())),
     }
     rep.apo = Some(a);
     rep
@@ -320,6 +445,46 @@ mod tests {
     }
 
     #[test]
+    fn setups_own_their_eq_and_presets_stay_untouched() {
+        let mut s = State::default();
+        let t = Target::Global;
+        // sync_setups must never auto-create setups behind the user's back.
+        s.mic_mut("{mic-1}", "Mic 1");
+        s.sync_setups();
+        assert!(s.setups.is_empty());
+
+        let a = s.add_setup(&t, "Mine");
+        let preset = s.find_profile("bass boost").unwrap();
+        s.global.profile = Some(preset);
+        let before = s.profile(preset).unwrap().clone();
+        // All editors copy a preset before the first change.
+        let id = s.editable_profile(&t);
+        s.profile_mut(id).unwrap().tone.bass += 3.0;
+        s.sync_setups();
+        assert_eq!(s.profile(preset).unwrap(), &before);
+        let mine = s.global.profile.unwrap();
+        assert_ne!(mine, preset);
+        assert!(s.profile(mine).unwrap().private);
+        // The active setup followed the edit.
+        assert_eq!(s.active_setup, Some(a));
+        assert_eq!(s.setups.iter().find(|x| x.id == a).unwrap().chain.profile, Some(mine));
+        // A second setup is independent of the first.
+        let b = s.add_setup(&t, "Other");
+        let other = s.global.profile.unwrap();
+        assert_ne!(other, mine);
+        s.profile_mut(other).unwrap().tone.bass = -5.0;
+        assert_ne!(s.profile(mine).unwrap().tone.bass, -5.0);
+        // Deleting a setup frees its private profile and never recreates a setup.
+        s.apply_setup(&t, a);
+        s.delete_setup(b);
+        s.sync_setups();
+        assert!(s.profile(other).is_none());
+        assert_eq!(s.setups.len(), 1);
+        // Private profiles never show up as presets.
+        assert!(s.profiles_for(false).all(|p| !p.private));
+    }
+
+    #[test]
     fn microphone_profiles_are_kept_apart() {
         let s = State::default();
         assert!(s.profiles_for(true).count() >= 5);
@@ -359,6 +524,75 @@ mod tests {
         let text = render(&s, &[dev("{abc}")]);
         assert!(!text.contains("Filter:"));
         assert!(text.contains("Preamp:"), "level-matched bypass keeps preamp: {text}");
+    }
+
+    #[test]
+    fn invalid_actions_are_inactive_until_repaired() {
+        let mut state = State::default();
+        let mic = Target::Mic("mic".into());
+        let mic_setup = state.add_setup(&mic, "Voice");
+        let mic_profile = state.profiles_for(true).next().unwrap().id;
+        let target = Target::Global;
+        let profile = state.profiles_for(false).next().unwrap().id;
+        let deleted = state.add_setup(&target, "Deleted");
+        state.delete_setup(deleted);
+        let id = state.new_id();
+        let ctx = Context::default();
+        for action in [
+            Action::UseSetup {
+                target: target.clone(),
+                setup: 0,
+            },
+            Action::UseSetup {
+                target: target.clone(),
+                setup: deleted,
+            },
+            Action::UseSetup {
+                target: target.clone(),
+                setup: mic_setup,
+            },
+            Action::UseProfile {
+                target: target.clone(),
+                profile: 0,
+            },
+            Action::UseProfile {
+                target: target.clone(),
+                profile: mic_profile,
+            },
+            Action::UseProfile {
+                target: mic.clone(),
+                profile,
+            },
+            Action::Strength {
+                target: Target::Device(String::new()),
+                value: 0.1,
+            },
+            Action::Strength {
+                target: mic.clone(),
+                value: 0.2,
+            },
+        ] {
+            state.rules = vec![Rule {
+                id,
+                name: "Needs repair".into(),
+                enabled: true,
+                trigger: Trigger::TimeRange {
+                    start: "22:00".into(),
+                    end: "07:00".into(),
+                },
+                action,
+            }];
+            assert!(rule_active(&state.rules[0], &ctx));
+            let (eff, active) = effective(&state, &ctx);
+            assert_eq!(eff, state);
+            assert!(active.is_empty());
+            assert_eq!(active_rules(&state, &ctx), active);
+        }
+        state.rules[0].action = Action::UseProfile { target, profile };
+        let (eff, active) = effective(&state, &ctx);
+        assert_eq!(eff.global.profile, Some(profile));
+        assert_eq!(active, vec![id]);
+        assert_eq!(active_rules(&state, &ctx), active);
     }
 
     #[test]
@@ -407,5 +641,52 @@ mod tests {
         let r = resolve(&s, &s.global);
         assert!((r.correction[0].gain - 3.0).abs() < 1e-6);
         assert!((r.preamp + 3.0).abs() < 0.11);
+    }
+
+    #[test]
+    fn setup_rules_and_per_device_setups() {
+        let mut s = State::default();
+        s.sync_setups();
+        let a = s.add_setup(&Target::Global, "Headphones");
+        s.global.balance = 2.0;
+        s.sync_setups();
+        let b = s.add_setup(&Target::Global, "Speakers");
+        s.global.balance = -1.5;
+        s.sync_setups();
+        assert_eq!(s.find_setup("head", false), Some(a));
+
+        // Rule switches to setup A.
+        let rid = s.new_id();
+        s.rules.push(Rule {
+            id: rid,
+            name: "Night".into(),
+            enabled: true,
+            trigger: Trigger::TimeRange {
+                start: "22:00".into(),
+                end: "07:00".into(),
+            },
+            action: Action::UseSetup {
+                target: Target::Global,
+                setup: a,
+            },
+        });
+        let (eff, active) = effective(
+            &s,
+            &Context {
+                minutes: 23 * 60,
+                ..Default::default()
+            },
+        );
+        assert_eq!(active, vec![rid]);
+        assert_eq!(eff.active_setup, Some(a));
+        assert!((eff.global.balance - 2.0).abs() < 1e-6);
+
+        // Detached device tracks its own active setup independently of Global.
+        s.detach_device("{dev-1}", "DAC");
+        let dev = Target::Device("{dev-1}".into());
+        s.apply_setup(&dev, a);
+        assert_eq!(s.active_setup_for(&dev), Some(a));
+        assert_eq!(s.active_setup_for(&Target::Global), Some(b));
+        assert!((s.chain(&dev).balance - 2.0).abs() < 1e-6);
     }
 }

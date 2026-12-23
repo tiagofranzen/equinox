@@ -18,11 +18,24 @@ use equinox::eqtext;
 #[cfg(windows)]
 use equinox::miclib;
 use equinox::model::{Action, Band, Correction, FilterKind, Mode, Profile, State, Target, Tone, Trigger};
+use equinox::model::{BALANCE_LIMIT, PREAMP_MIN, preamp_max};
+use equinox::store::Store;
 use equinox::sys;
+
+fn finite(raw: &str) -> Result<f32, String> {
+    raw.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| "Enter a finite number".to_owned())
+}
 
 const EXAMPLES: &str = "\
 EXAMPLES
   eqx status                         what's applied where
+  eqx scope output                   show Windows playback on the Rigol
+  eqx scope input                    show the default microphone on the Rigol
+  eqx setup new Studio               save this sound as a setup
+  eqx setup use Studio               switch to a complete setup
   eqx use \"bass boost\"               switch profile (current device, or everywhere)
   eqx use vocal -d headphones        per-device: give the headphones their own profile
   eqx toggle                         A/B: bypass on/off (level-matched)
@@ -35,6 +48,8 @@ EXAMPLES
 
 MICROPHONES
   eqx mic list                       input devices
+  eqx mode auto --mic default        follow the Windows input (manual to switch back)
+  eqx setup use Voice --mic default  remember Voice for this microphone in Auto
   eqx mic apply solocast             find a microphone in the library and correct it
   eqx use \"voice clarity\" --mic default    any command works on a microphone with --mic
   eqx tone --bass 2 --mic default
@@ -78,7 +93,7 @@ enum Cmd {
     Off,
     /// Flip between on and bypassed.
     Toggle,
-    /// One sound everywhere, or a chain per device.
+    /// Output mode, or input mode (auto/manual) with --mic default.
     Mode { mode: ModeArg },
     /// Preamp in dB, or "auto" to prevent clipping automatically.
     Preamp {
@@ -90,6 +105,7 @@ enum Cmd {
     /// Left/right balance in dB (positive = right).
     Balance {
         #[arg(allow_hyphen_values = true)]
+        #[arg(value_parser = finite)]
         db: f32,
         #[arg(short, long)]
         device: Option<String>,
@@ -97,16 +113,21 @@ enum Cmd {
     /// Simple-mode tone sliders, in dB.
     Tone {
         #[arg(long, allow_hyphen_values = true)]
+        #[arg(value_parser = finite)]
         bass: Option<f32>,
         #[arg(long, allow_hyphen_values = true)]
+        #[arg(value_parser = finite)]
         warmth: Option<f32>,
         #[arg(long, allow_hyphen_values = true)]
+        #[arg(value_parser = finite)]
         clarity: Option<f32>,
         #[arg(long, allow_hyphen_values = true)]
+        #[arg(value_parser = finite)]
         air: Option<f32>,
         /// Reset all four to 0.
         #[arg(long)]
         reset: bool,
+        /// Use a library preset. Explicit preset edits preserve existing setups.
         #[arg(short, long)]
         profile: Option<String>,
         #[arg(short, long)]
@@ -116,10 +137,17 @@ enum Cmd {
     Band {
         #[command(subcommand)]
         cmd: BandCmd,
+        /// Use a library preset. Explicit preset edits preserve existing setups.
         #[arg(short, long, global = true)]
         profile: Option<String>,
         #[arg(short, long, global = true)]
         device: Option<String>,
+    },
+    /// Manage saved setups (complete chains: profile, correction, strength, preamp, balance).
+    #[command(alias = "setups")]
+    Setup {
+        #[command(subcommand)]
+        cmd: Option<SetupCmd>,
     },
     /// Create, copy, rename or delete profiles.
     Profile {
@@ -139,6 +167,7 @@ enum Cmd {
     },
     /// Export the full chain (or one profile) as an Equalizer APO / AutoEq text file.
     Export {
+        /// Use a library preset. Explicit preset edits preserve existing setups.
         #[arg(short, long)]
         profile: Option<String>,
         #[arg(short, long)]
@@ -159,12 +188,16 @@ enum Cmd {
     },
     /// How much of the headphone correction to apply, 0-150 %.
     Strength {
+        #[arg(value_parser = finite)]
         percent: f32,
         #[arg(short, long)]
         device: Option<String>,
     },
     /// Draw the frequency response in the terminal.
     Curve {
+        /// Show the saved curve without live automation or bypass.
+        #[arg(long)]
+        saved: bool,
         #[arg(short, long)]
         device: Option<String>,
     },
@@ -184,6 +217,10 @@ enum Cmd {
     /// Start the tray agent at sign-in.
     Startup { state: OnOff },
     #[cfg(windows)]
+    /// Rigol Audio. Select output or input (default microphone), connect by local IPv4, or use on/off.
+    /// Omit the argument to see the current source, destination and tray state.
+    Scope { target: Option<String> },
+    #[cfg(windows)]
     /// The background tray agent (rules, hotkeys).
     Agent { action: AgentArg },
     /// Start Easy Effects with the equinox preset (what the login entry runs).
@@ -194,7 +231,7 @@ enum Cmd {
     /// Re-write the Equalizer APO config from the saved state.
     Apply,
     #[cfg(windows)]
-    /// Install the latest release from GitHub (or just look with --check).
+    /// Check GitHub for a newer upstream release (this fork never self-updates).
     Update {
         #[arg(long)]
         check: bool,
@@ -208,9 +245,12 @@ enum BandCmd {
     /// Add a band: TYPE (pk, ls, hs, lp, hp, notch, bp), Hz, dB, Q.
     Add {
         kind: String,
+        #[arg(value_parser = finite)]
         freq: f32,
         #[arg(allow_hyphen_values = true)]
+        #[arg(value_parser = finite)]
         gain: Option<f32>,
+        #[arg(value_parser = finite)]
         q: Option<f32>,
     },
     /// Change band N (1-based).
@@ -219,10 +259,13 @@ enum BandCmd {
         #[arg(long)]
         kind: Option<String>,
         #[arg(long)]
+        #[arg(value_parser = finite)]
         freq: Option<f32>,
         #[arg(long, allow_hyphen_values = true)]
+        #[arg(value_parser = finite)]
         gain: Option<f32>,
         #[arg(long)]
+        #[arg(value_parser = finite)]
         q: Option<f32>,
         #[arg(long)]
         on: bool,
@@ -233,6 +276,59 @@ enum BandCmd {
     Rm { index: usize },
     /// Remove all bands.
     Clear,
+}
+
+#[derive(Subcommand)]
+enum SetupCmd {
+    /// Keep an input or output flat in Auto until another setup is chosen.
+    Unassign {
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// List saved setups.
+    List {
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Switch to a saved setup.
+    Use {
+        setup: String,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Save the current sound as a new setup.
+    New {
+        name: String,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Duplicate a saved setup and switch to the copy.
+    #[command(alias = "copy")]
+    Duplicate {
+        setup: String,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Rename a saved setup.
+    Rename { setup: String, name: String },
+    /// Delete a saved setup.
+    Rm {
+        setup: String,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Import a .setup.json file and switch to it.
+    Import {
+        file: PathBuf,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Export a setup as a .setup.json file (or stdout).
+    Export {
+        setup: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -274,6 +370,7 @@ enum AutoEqCmd {
         device: Option<String>,
         /// 0-150 %.
         #[arg(long)]
+        #[arg(value_parser = finite)]
         strength: Option<f32>,
     },
     /// Remove the headphone correction.
@@ -308,6 +405,7 @@ enum MicCmd {
         device: Option<String>,
         /// 0-150 %.
         #[arg(long)]
+        #[arg(value_parser = finite)]
         strength: Option<f32>,
     },
     /// Remove the microphone correction.
@@ -330,6 +428,7 @@ enum MicCmd {
         device: Option<String>,
         /// How long to listen.
         #[arg(long, default_value_t = 3.0)]
+        #[arg(value_parser = finite)]
         seconds: f32,
     },
     /// Hear yourself: play the microphone, EQ included, through the default output.
@@ -338,9 +437,11 @@ enum MicCmd {
         device: Option<String>,
         /// Playback volume, 0-200 %.
         #[arg(long, default_value_t = 100.0)]
+        #[arg(value_parser = finite)]
         volume: f32,
         /// Stop after this many seconds instead of waiting for Enter.
         #[arg(long)]
+        #[arg(value_parser = finite)]
         seconds: Option<f32>,
     },
 }
@@ -371,12 +472,16 @@ enum ApoCmd {
     Disable { devices: Vec<String> },
     /// Open Equalizer APO's own Device Selector.
     Selector,
+    /// Add (or repair) "Equinox" in Sound settings' Audio enhancements for
+    /// microphones, and select it on the ones with the EQ (one admin prompt).
+    Pack,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ModeArg {
     Global,
-    #[value(alias = "per-device", alias = "device", alias = "perdevice")]
+    Auto,
+    #[value(alias = "per-device", alias = "device", alias = "perdevice", alias = "manual")]
     PerDevice,
 }
 
@@ -407,6 +512,7 @@ fn main() -> ExitCode {
 }
 
 struct Ctx {
+    store: Store,
     state: State,
     devices: Vec<AudioDevice>,
     mics: Vec<AudioDevice>,
@@ -418,9 +524,13 @@ struct Ctx {
 impl Ctx {
     /// A microphone by name, GUID or 'default'. Its entry is created when `write`.
     fn mic_target(&mut self, query: &str, write: bool) -> Result<Target> {
-        let d = devices::find(&self.mics, query)
-            .ok_or_else(|| anyhow!("no microphone matches '{query}' (see `eqx mic list`)"))?
-            .clone();
+        let d = if query.trim().eq_ignore_ascii_case("default") {
+            devices::current_input(&self.mics)
+        } else {
+            devices::find(&self.mics, query)
+        }
+        .ok_or_else(|| anyhow!("no microphone matches '{query}' (see `eqx mic list`)"))?
+        .clone();
         if write {
             self.state.mic_mut(&d.id, &d.label());
         }
@@ -433,6 +543,17 @@ impl Ctx {
     fn target(&mut self, device: &Option<String>, write: bool) -> Result<Target> {
         if let Some(q) = self.mic.clone() {
             return self.mic_target(&q, write);
+        }
+        if self.state.mode == Mode::Auto {
+            let d = match device {
+                Some(q) => devices::find(&self.devices, q).ok_or_else(|| anyhow!("No output device matches '{q}'. Use eqx devices."))?,
+                None => devices::current_output(&self.devices).context("No active Windows default playback device")?,
+            };
+            if write {
+                let sid = self.state.auto_setup(&d.id).map(|s| s.id);
+                self.state.assign_output(&d.id, &d.label(), sid);
+            }
+            return Ok(Target::Device(d.id.clone()));
         }
         let Some(q) = device else {
             return Ok(match (self.state.mode, self.devices.iter().find(|d| d.default)) {
@@ -475,6 +596,13 @@ impl Ctx {
         }
     }
 
+    /// A setup by name, matching the kind (output or microphone) the command is about.
+    fn find_setup(&self, query: &str) -> Result<u64> {
+        self.state
+            .find_setup(query, self.mic.is_some())
+            .ok_or_else(|| anyhow!("no unique setup matches '{query}' (see `eqx setup list`)"))
+    }
+
     /// A profile by name, preferring the kind (output or microphone) the command is about.
     fn find_profile(&self, query: &str) -> Result<u64> {
         self.state
@@ -484,19 +612,30 @@ impl Ctx {
 
     fn profile_arg(&mut self, profile: &Option<String>, device: &Option<String>) -> Result<u64> {
         match profile {
-            Some(p) => self.find_profile(p),
+            Some(p) => {
+                let id = self.find_profile(p)?;
+                let count = self.state.preserve_setups_using(id);
+                if count > 0 {
+                    eprintln!("Editing the library preset. Kept {count} saved setup(s) unchanged.");
+                }
+                Ok(id)
+            }
             None => {
                 let t = self.target(device, true)?;
-                Ok(self.state.ensure_profile(&t))
+                Ok(self.state.editable_profile(&t))
             }
         }
     }
 
     /// Save, push to Equalizer APO and warn about anything that keeps it from being heard.
-    fn commit(&self) -> Result<()> {
-        self.state.save().context("saving state")?;
+    fn commit(&mut self) -> Result<()> {
+        self.commit_with_rules().map(|_| ())
+    }
+
+    fn commit_with_rules(&mut self) -> Result<Vec<u64>> {
+        self.store.save(&mut self.state).context("saving state")?;
         let ctx = engine::Context::capture(&self.state, &self.devices);
-        let rep = engine::apply(&self.state, &self.devices, &ctx);
+        let rep = self.store.publish(|| engine::apply(&self.state, &self.devices, &ctx))?;
         if let Some(e) = rep.error {
             eprintln!("warning: {e}");
         } else if !rep.hooked && cfg!(windows) {
@@ -504,7 +643,7 @@ impl Ctx {
         }
         // Easy Effects works on every output; the per-device checks below are Windows-only.
         if cfg!(not(windows)) {
-            return Ok(());
+            return Ok(rep.active_rules);
         }
         if self.mic.is_none()
             && let Some(d) = self.devices.iter().find(|d| d.default)
@@ -517,7 +656,7 @@ impl Ctx {
         }
         // A microphone with an EQ that the audio engine can't apply yet.
         for d in self.mics.iter().filter(|d| d.active && !d.apo) {
-            if self.state.mic(&d.id).is_some_and(|m| m.chain != equinox::model::Chain::FLAT) {
+            if self.state.chain(&Target::Mic(d.id.clone())) != &equinox::model::Chain::FLAT {
                 eprintln!(
                     "warning: Equalizer APO isn't installed on '{}'; run `eqx apo enable \"{}\"`",
                     d.label(),
@@ -525,7 +664,7 @@ impl Ctx {
                 );
             }
         }
-        Ok(())
+        Ok(rep.active_rules)
     }
 
     fn print(&self, human: impl FnOnce() -> String, json: impl FnOnce() -> serde_json::Value) {
@@ -540,9 +679,82 @@ impl Ctx {
     }
 }
 
+#[cfg(windows)]
+fn scope_command(target: Option<&str>, json: bool) -> Result<()> {
+    use equinox::scope::{Control, Settings, Source};
+    let control = Control::open()?;
+    let scope = if let Some(target) = target {
+        let address = match target {
+            "input" | "output" | "off" | "on" => None,
+            ip => Some(Settings::parse(ip).map_err(|e| anyhow!(e))?),
+        };
+        let connect = address.is_some() || target == "on";
+        if target == "on" && Store::open()?.saved().settings.scope.address.is_none() {
+            bail!("Set the scope address first with eqx scope <IPv4>");
+        }
+        // Stop the previous route before even reading state.json. A malformed
+        // file must never prevent an emergency 'scope off'.
+        let scope = control.change(|paused| {
+            let mut store = Store::open()?;
+            let mut state = store.saved().clone();
+            let s = &mut state.settings;
+            match target {
+                "input" => s.scope.source = Source::Input,
+                "output" => s.scope.source = Source::Output,
+                "off" => s.scope.enabled = false,
+                _ => {
+                    s.scope.address = address.or(s.scope.address);
+                    if s.scope.address.is_none() {
+                        return Err(std::io::Error::other("Set the scope address first with eqx scope <IPv4>"));
+                    }
+                    s.scope.enabled = true;
+                    s.agent = true;
+                }
+            }
+            store.save_scope(&mut state, paused, connect)?;
+            Ok(state.settings.scope)
+        })?;
+        // Picking a source must never start a stopped tray on its own.
+        if connect && std::env::var_os("EQUINOX_HOME").is_none() {
+            sys::start_agent().context("starting the tray agent")?;
+        }
+        scope
+    } else {
+        Store::open()?.saved().settings.scope.clone()
+    };
+    let agent = sys::agent_running();
+    let paused = control.paused();
+    let enabled = scope.enabled && !paused;
+    if json {
+        let status = json!({"address":scope.address, "enabled":enabled, "source":scope.source, "agent":agent, "paused":paused});
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        println!(
+            "Rigol Audio {} · {} · {} · tray {}",
+            if paused {
+                "paused · settings error"
+            } else if enabled {
+                "on"
+            } else {
+                "off"
+            },
+            scope.source.label(),
+            scope.address.map(|ip| ip.to_string()).unwrap_or_else(|| "no address".into()),
+            if agent { "running" } else { "stopped" }
+        );
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(Cmd::Scope { target }) = &cli.cmd {
+        return scope_command(target.as_deref(), cli.json);
+    }
+    let store = Store::open()?;
     let mut c = Ctx {
-        state: State::load(),
+        state: store.saved().clone(),
+        store,
         devices: devices::list(),
         mics: devices::list_capture(),
         mic: cli.mic,
@@ -573,7 +785,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Profiles => {
             let in_use: Vec<u64> = std::iter::once(&c.state.global)
                 .chain(c.state.devices.iter().map(|d| &d.chain))
-                .chain(c.state.mics.iter().map(|d| &d.chain))
+                .chain(c.state.mics.iter().map(|d| c.state.chain(&Target::Mic(d.id.clone()))))
                 .filter_map(|ch| ch.profile)
                 .collect();
             c.print(
@@ -617,11 +829,25 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::On => set_bypass(&mut c, Some(false)),
         Cmd::Off => set_bypass(&mut c, Some(true)),
         Cmd::Toggle => set_bypass(&mut c, None),
+        Cmd::Mode { mode } if c.mic.is_some() => {
+            c.state.input_auto = match mode {
+                ModeArg::Global => bail!("Microphones support auto or manual mode"),
+                ModeArg::Auto => true,
+                ModeArg::PerDevice => false,
+            };
+            devices::link_new_inputs(&mut c.state, &c.mics);
+            c.commit()?;
+            let name = if c.state.input_auto { "auto" } else { "manual" };
+            c.print(|| format!("input mode: {name}"), || json!({"input_mode": name}));
+            Ok(())
+        }
         Cmd::Mode { mode } => {
             c.state.mode = match mode {
                 ModeArg::Global => Mode::Global,
+                ModeArg::Auto => Mode::Auto,
                 ModeArg::PerDevice => Mode::PerDevice,
             };
+            devices::link_new_outputs(&mut c.state, &c.devices);
             c.commit()?;
             c.print(
                 || format!("mode: {}", mode_name(c.state.mode)),
@@ -632,18 +858,15 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Preamp { value, device } => {
             let t = c.target(&device, true)?;
             // Microphones often need real gain, outputs rarely do.
-            let max = if t.is_mic() { 24.0 } else { 12.0 };
+            let max = preamp_max(t.is_mic());
             let ch = c.state.chain_mut(&t);
             if value.eq_ignore_ascii_case("auto") {
                 ch.auto_preamp = true;
             } else {
                 ch.auto_preamp = false;
-                ch.preamp = value
-                    .trim_end_matches("dB")
-                    .trim()
-                    .parse::<f32>()
-                    .context("preamp: a number in dB, or auto")?
-                    .clamp(-30.0, max);
+                ch.preamp = finite(value.trim_end_matches("dB").trim())
+                    .map_err(|e| anyhow!(e))?
+                    .clamp(PREAMP_MIN, max);
             }
             c.commit()?;
             let r = engine::resolve(&c.state, c.state.chain(&t));
@@ -655,7 +878,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Balance { db, device } => {
             let t = c.target(&device, true)?;
-            c.state.chain_mut(&t).balance = db.clamp(-12.0, 12.0);
+            let db = db.clamp(-BALANCE_LIMIT, BALANCE_LIMIT);
+            c.state.chain_mut(&t).balance = db;
             c.commit()?;
             c.print(
                 || format!("balance {} on {}", dsp::fmt_db(db), c.target_name(&t)),
@@ -696,6 +920,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Band { cmd, profile, device } => band(&mut c, cmd, &profile, &device),
+        Cmd::Setup { cmd } => setup_cmd(&mut c, cmd.unwrap_or(SetupCmd::List { device: None })),
         Cmd::Profile { cmd } => profile_cmd(&mut c, cmd),
         Cmd::Import {
             file,
@@ -735,6 +960,7 @@ fn run(cli: Cli) -> Result<()> {
                     tone: Tone::default(),
                     bands: parsed.bands,
                     mic: t.is_mic(),
+                    private: false,
                 });
                 c.state.chain_mut(&t).profile = Some(id);
                 c.commit()?;
@@ -781,7 +1007,8 @@ fn run(cli: Cli) -> Result<()> {
                 };
                 bail!("{} has no correction (try `{hint}`)", c.target_name(&t));
             }
-            ch.strength = (percent / 100.0).clamp(0.0, 1.5);
+            let percent = percent.clamp(0.0, 150.0);
+            ch.strength = percent / 100.0;
             c.commit()?;
             c.print(
                 || format!("correction strength {percent:.0}% on {}", c.target_name(&t)),
@@ -789,15 +1016,32 @@ fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
-        Cmd::Curve { device } => {
+        Cmd::Curve { device, saved } => {
             let t = c.target(&device, false)?;
-            let r = engine::resolve(&c.state, c.state.chain(&t));
+            let ctx = engine::Context::capture(&c.state, &c.devices);
+            let (eff, _) = engine::effective(&c.state, &ctx);
+            let state = if saved { &c.state } else { &eff };
+            let bypassed = !saved && state.bypassed(&t);
+            let mut r = engine::resolve(state, state.chain(&t));
+            if bypassed {
+                let preamp = if state.settings.level_matched_bypass { r.preamp } else { 0.0 };
+                r = Resolved {
+                    preamp,
+                    ..Default::default()
+                };
+            }
             c.print(
-                || ascii_curve(&r),
+                || {
+                    if bypassed {
+                        format!("Bypassed\n{}", ascii_curve(&r))
+                    } else {
+                        ascii_curve(&r)
+                    }
+                },
                 || {
                     let f = dsp::log_freqs(64, dsp::F_MIN, dsp::F_MAX);
                     let g = dsp::response(&r.all(), &r.graphic, &f);
-                    json!({"freqs": f, "db": g, "preamp": r.preamp})
+                    json!({"freqs": f, "db": g, "preamp": r.preamp, "bypassed": bypassed})
                 },
             );
             Ok(())
@@ -805,12 +1049,16 @@ fn run(cli: Cli) -> Result<()> {
         #[cfg(windows)]
         Cmd::Rules { cmd } => rules_cmd(&mut c, cmd.unwrap_or(RuleCmd::List)),
         #[cfg(windows)]
-        Cmd::Apo { cmd } => apo_cmd(&c, cmd),
+        Cmd::Apo { cmd } => apo_cmd(&mut c, cmd),
         #[cfg(windows)]
         Cmd::Startup { state } => {
+            if matches!(state, OnOff::On) && !c.state.settings.agent {
+                c.state.settings.agent = true;
+                c.store.save(&mut c.state)?;
+            }
             sys::set_autostart(matches!(state, OnOff::On)).context("updating the Run key")?;
             if matches!(state, OnOff::On) {
-                sys::start_agent();
+                sys::start_agent().context("starting the tray agent")?;
             }
             c.print(
                 || format!("start at sign-in: {}", if sys::autostart_enabled() { "on" } else { "off" }),
@@ -819,14 +1067,16 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
+        Cmd::Scope { .. } => unreachable!("handled before device enumeration"),
+        #[cfg(windows)]
         Cmd::Agent { action } => {
             match action {
                 AgentArg::Start => {
                     if !c.state.settings.agent {
                         c.state.settings.agent = true;
-                        c.state.save()?;
+                        c.store.save(&mut c.state)?;
                     }
-                    sys::start_agent();
+                    sys::start_agent().context("starting the tray agent")?;
                     std::thread::sleep(std::time::Duration::from_millis(600));
                 }
                 AgentArg::Stop => sys::stop_agent(),
@@ -860,42 +1110,24 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
-        Cmd::Update { check } => {
+        Cmd::Update { check: _ } => {
             let current = equinox::update::current_version();
             let Some(rel) = equinox::update::check().map_err(|e| anyhow!(e))? else {
                 c.print(
                     || format!("equinox {current} is the latest release"),
-                    || json!({"current": current, "available": null}),
+                    || json!({"current": current, "available": null, "self_update": false}),
                 );
                 return Ok(());
             };
-            if check {
-                c.print(
-                    || {
-                        format!(
-                            "equinox {} is available (you have {current}); run `eqx update` to install it",
-                            rel.version
-                        )
-                    },
-                    || json!({"current": current, "available": rel.version}),
-                );
-                return Ok(());
-            }
-            eprintln!("Downloading equinox {}…", rel.version);
-            // The tray agent is stopped for the swap; bring it back if it was running.
-            let agent = sys::agent_running();
-            equinox::update::install(&rel, |_| {}).map_err(|e| anyhow!(e))?;
-            if agent {
-                sys::start_agent();
-            }
+            let url = equinox::update::RELEASES_PAGE;
             c.print(
                 || {
                     format!(
-                        "updated to equinox {} (an open equinox window keeps the old version until you reopen it)",
+                        "equinox {} is available upstream (you have {current}). This fork doesn't self-update; see {url}",
                         rel.version
                     )
                 },
-                || json!({"updated": rel.version}),
+                || json!({"current": current, "available": rel.version, "self_update": false, "releases_url": url}),
             );
             Ok(())
         }
@@ -907,12 +1139,21 @@ fn set_bypass(c: &mut Ctx, bypass: Option<bool>) -> Result<()> {
     let mic = c.mic.is_some();
     let flag = if mic { &mut c.state.mic_bypass } else { &mut c.state.bypass };
     *flag = bypass.unwrap_or(!*flag);
-    let on = !*flag;
-    c.commit()?;
+    let saved_on = !*flag;
+    let active = c.commit_with_rules()?;
+    let forced = if mic { None } else { engine::bypass_override(&c.state, &active) };
+    let on = forced.map_or(saved_on, |(_, bypassed)| !bypassed);
     let what = if mic { "microphone EQ" } else { "EQ" };
+    let label = |on| if on { "on" } else { "bypassed" };
     c.print(
-        || format!("{what} {}", if on { "on" } else { "bypassed" }),
-        || json!({"enabled": on, "microphones": mic}),
+        || {
+            if let Some((id, _)) = forced {
+                format!("{what} {} under rule {id} · saved setting {}", label(on), label(saved_on))
+            } else {
+                format!("{what} {}", label(on))
+            }
+        },
+        || json!({"enabled": on, "saved_enabled":saved_on,"rule":forced.map(|(id,_)|id),"microphones": mic}),
     );
     Ok(())
 }
@@ -920,6 +1161,7 @@ fn set_bypass(c: &mut Ctx, bypass: Option<bool>) -> Result<()> {
 fn mode_name(m: Mode) -> &'static str {
     match m {
         Mode::Global => "global",
+        Mode::Auto => "auto",
         Mode::PerDevice => "per-device",
     }
 }
@@ -957,7 +1199,14 @@ fn status(c: &Ctx) -> Result<()> {
     let (eff, active) = engine::effective(&c.state, &ctx);
     let apo = apo::detect();
     let default = c.devices.iter().find(|d| d.default);
-    let targets: Vec<(String, Target)> = match eff.mode {
+    let input_mode = if c.state.input_auto { "auto" } else { "manual" };
+    let targets: Vec<(String, Target)> = match c.state.mode {
+        Mode::Auto => c
+            .devices
+            .iter()
+            .filter(|d| d.active)
+            .map(|d| (d.label(), Target::Device(d.id.clone())))
+            .collect(),
         Mode::Global => vec![("All devices".into(), Target::Global)],
         Mode::PerDevice => {
             let mut v = vec![("Default (following)".to_string(), Target::Global)];
@@ -981,7 +1230,7 @@ fn status(c: &Ctx) -> Result<()> {
             let mut s = format!(
                 "equinox  {}  ·  {} mode\n",
                 if eff.bypass { "○ bypassed" } else { "● on" },
-                mode_name(eff.mode)
+                mode_name(c.state.mode)
             );
             s += &match &apo {
                 Some(a) if cfg!(not(windows)) => format!("{} · preset '{}' {}\n", a.version, equinox::easyeffects::current_name(), if a.hooked() { "loaded ✓" } else { "not written yet" }),
@@ -1001,7 +1250,10 @@ fn status(c: &Ctx) -> Result<()> {
                     Target::Global if eff.mode == Mode::Global => "▸",
                     _ => " ",
                 };
-                s += &format!("{mark} {name:<34} {desc:<34} preamp {}\n", dsp::fmt_db(r.preamp));
+                let label=if c.state.mode==Mode::Auto{
+                    eff.active_setup_for(t).and_then(|id|eff.setup(id)).map(|s|format!("{} · {desc}",s.name)).unwrap_or(desc)
+                }else{desc};
+                s += &format!("{mark} {name:<34} {label:<34} preamp {}\n", dsp::fmt_db(r.preamp));
             }
             if !rules.is_empty() {
                 s += &format!("\nActive rules: {}\n", rules.join(", "));
@@ -1011,10 +1263,14 @@ fn status(c: &Ctx) -> Result<()> {
                 .iter()
                 .filter(|d| d.active && (d.default || eff.mic(&d.id).is_some()))
                 .collect();
-            if !mics.is_empty() {
-                s += &format!("\nMicrophones  {}\n", if eff.mic_bypass { "○ bypassed" } else { "● on" });
+            if c.state.input_auto || !mics.is_empty() {
+                s += &format!("\nMicrophones  {input_mode}  {}\n", if eff.mic_bypass { "○ bypassed" } else { "● on" });
                 for d in mics {
-                    let (desc, r) = chain_summary(&eff, eff.chain(&Target::Mic(d.id.clone())));
+                    let t = Target::Mic(d.id.clone());
+                    let (mut desc, r) = chain_summary(&eff, eff.chain(&t));
+                    if c.state.input_auto && let Some(s) = eff.active_setup_for(&t).and_then(|id| eff.setup(id)) {
+                        desc = format!("{} · {desc}", s.name);
+                    }
                     s += &format!(
                         "{} {:<34} {desc:<34} preamp {}{}\n",
                         if d.default { "▸" } else { " " },
@@ -1029,20 +1285,23 @@ fn status(c: &Ctx) -> Result<()> {
         || {
             json!({
                 "enabled": !eff.bypass,
-                "mode": mode_name(eff.mode),
+                "mode": mode_name(c.state.mode),
                 "apo": apo.as_ref().map(|a| json!({"version": a.version, "hooked": a.hooked(), "config": a.config})),
                 "default_device": default.map(|d| json!({"id": d.id, "name": d.label(), "apo": d.apo})),
                 "targets": targets.iter().map(|(n, t)| {
                     let ch = eff.chain(t);
                     let (desc, r) = chain_summary(&eff, ch);
-                    json!({"name": n, "summary": desc, "profile": ch.profile, "correction": ch.correction.as_ref().map(|c| &c.name), "strength": ch.strength, "preamp": r.preamp, "peak": r.peak})
+                    json!({"name": n, "setup":eff.active_setup_for(t).and_then(|id|eff.setup(id)).map(|s|&s.name), "summary": desc, "profile": ch.profile, "correction": ch.correction.as_ref().map(|c| &c.name), "strength": ch.strength, "preamp": r.preamp, "peak": r.peak})
                 }).collect::<Vec<_>>(),
                 "active_rules": rules,
+                "input_mode": input_mode,
                 "microphones_enabled": !eff.mic_bypass,
                 "microphones": c.mics.iter().filter(|d| d.active).map(|d| {
-                    let ch = eff.chain(&Target::Mic(d.id.clone()));
+                    let target = Target::Mic(d.id.clone());
+                    let setup = eff.active_setup_for(&target).and_then(|id| eff.setup(id)).map(|s| &s.name);
+                    let ch = eff.chain(&target);
                     let (desc, r) = chain_summary(&eff, ch);
-                    json!({"id": d.id, "name": d.label(), "default": d.default, "apo": d.apo, "summary": desc, "profile": ch.profile, "correction": ch.correction.as_ref().map(|c| &c.name), "strength": ch.strength, "preamp": r.preamp})
+                    json!({"id": d.id, "name": d.label(), "default": d.default, "apo": d.apo, "setup": setup, "summary": desc, "profile": ch.profile, "correction": ch.correction.as_ref().map(|c| &c.name), "strength": ch.strength, "preamp": r.preamp})
                 }).collect::<Vec<_>>(),
             })
         },
@@ -1051,6 +1310,21 @@ fn status(c: &Ctx) -> Result<()> {
 }
 
 fn band(c: &mut Ctx, cmd: BandCmd, profile: &Option<String>, device: &Option<String>) -> Result<()> {
+    if matches!(cmd, BandCmd::List) {
+        let id = match profile {
+            Some(name) => Some(c.find_profile(name)?),
+            None => {
+                let target = c.target(device, false)?;
+                c.state.chain(&target).profile
+            }
+        };
+        if let Some(p) = id.and_then(|id| c.state.profile(id)) {
+            print_bands(c, p);
+        } else {
+            c.print(|| "Flat (no bands)".into(), || json!({"id": null, "name": "Flat", "bands": []}));
+        }
+        return Ok(());
+    }
     let id = c.profile_arg(profile, device)?;
     let p = c.state.profile_mut(id).unwrap();
     let pick = |p: &Profile, i: usize| -> Result<usize> {
@@ -1112,9 +1386,14 @@ fn band(c: &mut Ctx, cmd: BandCmd, profile: &Option<String>, device: &Option<Str
     }
     let p = c.state.profile(id).unwrap().clone();
     c.commit()?;
+    print_bands(c, &p);
+    Ok(())
+}
+
+fn print_bands(c: &Ctx, p: &Profile) {
     c.print(
         || {
-            let mut s = format!("{}  ({})\n", p.name, describe(&p));
+            let mut s = format!("{}  ({})\n", p.name, describe(p));
             for (i, b) in p.bands.iter().enumerate() {
                 s += &format!(
                     "{:>3}  {:<10} {:>9}  {:>8}  Q {:<5.2}{}\n",
@@ -1128,9 +1407,158 @@ fn band(c: &mut Ctx, cmd: BandCmd, profile: &Option<String>, device: &Option<Str
             }
             s
         },
-        || serde_json::to_value(&p).unwrap(),
+        || serde_json::to_value(p).unwrap(),
     );
-    Ok(())
+}
+
+fn setup_cmd(c: &mut Ctx, cmd: SetupCmd) -> Result<()> {
+    let mic = c.mic.is_some();
+    match cmd {
+        SetupCmd::Unassign { device } => {
+            if (mic && !c.state.input_auto) || (!mic && c.state.mode != Mode::Auto) {
+                bail!("Enable Auto for this device before unassigning its setup");
+            }
+            let t = c.target(&device, true)?;
+            c.state.set_active_setup(&t, None);
+            c.commit()?;
+            c.print(
+                || format!("{} will stay flat in Auto", c.target_name(&t)),
+                || json!({"target":c.target_name(&t),"setup":null}),
+            );
+            Ok(())
+        }
+        SetupCmd::List { device } => {
+            let t = c.target(&device, false)?;
+            let active = c.state.active_setup_for(&t);
+            let list: Vec<&equinox::model::Setup> = c.state.setups.iter().filter(|x| x.mic == mic).collect();
+            c.print(
+                || {
+                    if list.is_empty() {
+                        return "no setups saved".into();
+                    }
+                    list.iter()
+                        .map(|x| {
+                            let mark = if active == Some(x.id) { "*" } else { " " };
+                            let corr = x
+                                .chain
+                                .correction
+                                .as_ref()
+                                .map(|cr| format!("  + {} ({:.0}%)", cr.name, x.chain.strength * 100.0))
+                                .unwrap_or_default();
+                            format!("{mark} {}{corr}", x.name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                },
+                || {
+                    json!(
+                        list.iter()
+                            .map(|x| json!({
+                                "id": x.id,
+                                "name": x.name,
+                                "mic": x.mic,
+                                "active": active == Some(x.id),
+                                "correction": x.chain.correction.as_ref().map(|cr| &cr.name),
+                                "strength": x.chain.strength,
+                            }))
+                            .collect::<Vec<_>>()
+                    )
+                },
+            );
+            Ok(())
+        }
+        SetupCmd::Use { setup, device } => {
+            let t = c.target(&device, true)?;
+            let id = c.find_setup(&setup)?;
+            let name = c.state.setup(id).unwrap().name.clone();
+            c.state.apply_setup(&t, id);
+            if mic {
+                c.state.mic_bypass = false;
+            } else {
+                c.state.bypass = false;
+            }
+            c.commit()?;
+            c.print(
+                || format!("setup '{name}' → {}", c.target_name(&t)),
+                || json!({"setup": name, "id": id, "target": c.target_name(&t)}),
+            );
+            Ok(())
+        }
+        SetupCmd::New { name, device } => {
+            let t = c.target(&device, true)?;
+            let id = c.state.add_setup(&t, &name);
+            let final_name = c.state.setup(id).unwrap().name.clone();
+            c.commit()?;
+            c.print(
+                || format!("created setup '{final_name}'"),
+                || json!({"setup": final_name, "id": id}),
+            );
+            Ok(())
+        }
+        SetupCmd::Duplicate { setup, device } => {
+            let t = c.target(&device, true)?;
+            let src = c.find_setup(&setup)?;
+            let id = c
+                .state
+                .duplicate_setup(&t, src)
+                .ok_or_else(|| anyhow!("couldn't duplicate setup"))?;
+            let final_name = c.state.setup(id).unwrap().name.clone();
+            c.commit()?;
+            c.print(
+                || format!("duplicated setup as '{final_name}'"),
+                || json!({"setup": final_name, "id": id}),
+            );
+            Ok(())
+        }
+        SetupCmd::Rename { setup, name } => {
+            let id = c.find_setup(&setup)?;
+            let new = name.trim().to_string();
+            let old = c.state.setup(id).unwrap().name.clone();
+            c.state.rename_setup(id, &new).map_err(|e| anyhow!(e))?;
+            c.commit()?;
+            c.print(
+                || format!("renamed setup '{old}' → '{new}'"),
+                || json!({"id": id, "old": old, "name": new}),
+            );
+            Ok(())
+        }
+        SetupCmd::Rm { setup, device } => {
+            let t = c.target(&device, false)?;
+            let id = c.find_setup(&setup)?;
+            let name = c.state.setup(id).unwrap().name.clone();
+            c.state.remove_setup(&t, id);
+            c.commit()?;
+            c.print(|| format!("deleted setup '{name}'"), || json!({"deleted": name, "id": id}));
+            Ok(())
+        }
+        SetupCmd::Import { file, device } => {
+            let t = c.target(&device, true)?;
+            let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+            let id = c.state.import_setup(&t, &text).map_err(|e| anyhow!(e))?;
+            let name = c.state.setup(id).unwrap().name.clone();
+            c.commit()?;
+            c.print(
+                || format!("imported setup '{name}' → {}", c.target_name(&t)),
+                || json!({"setup": name, "id": id}),
+            );
+            Ok(())
+        }
+        SetupCmd::Export { setup, out } => {
+            let id = c.find_setup(&setup)?;
+            let json = c.state.export_setup(id).ok_or_else(|| anyhow!("couldn't export setup"))?;
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, &json).with_context(|| format!("writing {}", path.display()))?;
+                    c.print(
+                        || format!("exported setup to {}", path.display()),
+                        || json!({"file": path.display().to_string()}),
+                    );
+                }
+                None => println!("{json}"),
+            }
+            Ok(())
+        }
+    }
 }
 
 fn profile_cmd(c: &mut Ctx, cmd: ProfileCmd) -> Result<()> {
@@ -1145,6 +1573,7 @@ fn profile_cmd(c: &mut Ctx, cmd: ProfileCmd) -> Result<()> {
                 tone: Tone::default(),
                 bands: vec![],
                 mic: c.mic.is_some(),
+                private: false,
             });
             format!("created '{name}'")
         }
@@ -1155,6 +1584,7 @@ fn profile_cmd(c: &mut Ctx, cmd: ProfileCmd) -> Result<()> {
             c.state.profiles.push(Profile {
                 id,
                 name: name.clone(),
+                private: false,
                 ..src
             });
             format!("copied to '{name}'")
@@ -1569,6 +1999,13 @@ pub fn rule_text(s: &State, devices: &[AudioDevice], r: &equinox::model::Rule) -
         Target::Device(id) | Target::Mic(id) => dev_name(id),
     };
     let what = match &r.action {
+        Action::UseSetup { target: t, setup } => {
+            format!(
+                "use setup {} on {}",
+                s.setup(*setup).map(|x| x.name.as_str()).unwrap_or("?"),
+                target(t)
+            )
+        }
         Action::UseProfile { target: t, profile } => {
             format!(
                 "use {} on {}",
@@ -1583,7 +2020,7 @@ pub fn rule_text(s: &State, devices: &[AudioDevice], r: &equinox::model::Rule) -
 }
 
 #[cfg(windows)]
-fn apo_cmd(c: &Ctx, cmd: ApoCmd) -> Result<()> {
+fn apo_cmd(c: &mut Ctx, cmd: ApoCmd) -> Result<()> {
     if let ApoCmd::Install = cmd {
         if apo::detect().is_some() {
             println!("Equalizer APO is already installed");
@@ -1593,11 +2030,17 @@ fn apo_cmd(c: &Ctx, cmd: ApoCmd) -> Result<()> {
         let path = equinox::apo_setup::download_equalizer_apo().map_err(|e| anyhow!(e))?;
         eprintln!("Approve the Windows prompt; installing…");
         let dev: Vec<String> = c.devices.iter().filter(|d| d.default && d.active).map(|d| d.id.clone()).collect();
-        let rep = equinox::apo_setup::run_elevated(&dev, &[], Some(&path)).map_err(|e| anyhow!(e))?;
+        let rep = equinox::apo_setup::run_elevated(&dev, &[], Some(&path))?;
         if let Some(e) = rep.error {
             bail!(e);
         }
-        if let Some(a) = apo::detect() {
+        if !rep.installed_any(&dev) {
+            bail!(
+                "Equalizer APO installed, but no default output was enabled. Existing configuration preserved. Try 'eqx apo enable default'."
+            );
+        }
+        let a = apo::detect().context("Cannot locate the installed Equalizer APO")?;
+        if !a.hooked() {
             a.take_control().context("pointing Equalizer APO at equinox")?;
         }
         c.commit()?;
@@ -1618,6 +2061,14 @@ fn apo_cmd(c: &Ctx, cmd: ApoCmd) -> Result<()> {
                     if !foreign.is_empty() {
                         s += &format!("other config lines also active (they stack with equinox): {}\n", foreign.join(" | "));
                     }
+                    s += &format!(
+                        "\"Equinox\" in Sound settings: {}\n",
+                        match equinox::effectpack::status() {
+                            equinox::effectpack::Status::Installed => "installed".to_string(),
+                            equinox::effectpack::Status::Missing => "not installed (`eqx apo pack`)".to_string(),
+                            equinox::effectpack::Status::Unsupported(why) => format!("not available: {why}"),
+                        }
+                    );
                     s += &format!(
                         "installed on: {}\n",
                         if on.is_empty() { "no current device (`eqx apo enable <device>`)".to_string() } else { on.iter().map(|d| d.label()).collect::<Vec<_>>().join(", ") }
@@ -1648,13 +2099,47 @@ fn apo_cmd(c: &Ctx, cmd: ApoCmd) -> Result<()> {
             bail!("name the device(s), e.g. `eqx apo enable default` (see `eqx devices`)");
         }
         ApoCmd::Enable { devices: names } => apo_setup_cmd(c, &names, true)?,
+        ApoCmd::Pack => {
+            let mut mics: Vec<String> = c.mics.iter().filter(|d| d.active && d.apo).map(|d| d.id.clone()).collect();
+            if mics.is_empty() {
+                mics.extend(c.mics.iter().filter(|d| d.active && d.default).map(|d| d.id.clone()).take(1));
+            }
+            eprintln!("Approve the Windows prompt; sound restarts for a moment…");
+            let rep = equinox::apo_setup::run_elevated_pack(&mics)?;
+            if let Some(e) = &rep.error {
+                bail!("{e}");
+            }
+            if rep.installed_any(&mics) && !a.hooked() {
+                a.take_control().context("pointing Equalizer APO at equinox")?;
+            }
+            c.commit()?;
+            if let Some(e) = &rep.pack_error {
+                bail!("\"Equinox\" couldn't be added to Sound settings: {e}");
+            }
+            c.print(
+                || {
+                    let mut s = String::from("\"Equinox\" is in Sound settings: Sound > your microphone > Audio enhancements.\n");
+                    for d in rep.devices.iter().filter(|d| !d.note.is_empty()) {
+                        let name = c
+                            .mics
+                            .iter()
+                            .find(|x| x.id == d.guid)
+                            .map(|x| x.label())
+                            .unwrap_or_else(|| d.guid.clone());
+                        s += &format!("{name}: {}\n", d.note);
+                    }
+                    s
+                },
+                || serde_json::to_value(&rep).unwrap(),
+            );
+        }
         ApoCmd::Disable { devices: names } => apo_setup_cmd(c, &names, false)?,
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn apo_setup_cmd(c: &Ctx, names: &[String], enable: bool) -> Result<()> {
+fn apo_setup_cmd(c: &mut Ctx, names: &[String], enable: bool) -> Result<()> {
     // Outputs first, then microphones ("default" is the default output; --mic picks a microphone).
     let mut ids = Vec::new();
     if let Some(m) = &c.mic {
@@ -1669,9 +2154,15 @@ fn apo_setup_cmd(c: &Ctx, names: &[String], enable: bool) -> Result<()> {
     }
     eprintln!("Approve the Windows prompt; sound restarts for a moment…");
     let (install, remove) = if enable { (ids, vec![]) } else { (vec![], ids) };
-    let rep = equinox::apo_setup::run_elevated(&install, &remove, None).map_err(|e| anyhow!(e))?;
-    if enable && rep.devices.iter().any(|d| d.installed) && apo::detect().is_some_and(|a| !a.hooked()) {
-        apo::detect().unwrap().take_control().context("pointing Equalizer APO at equinox")?;
+    let rep = equinox::apo_setup::run_elevated(&install, &remove, None)?;
+    if let Some(e) = &rep.error {
+        bail!("{e}");
+    }
+    if rep.installed_any(&install)
+        && let Some(a) = apo::detect()
+        && !a.hooked()
+    {
+        a.take_control().context("pointing Equalizer APO at equinox")?;
     }
     c.commit()?;
     c.print(

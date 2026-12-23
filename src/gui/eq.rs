@@ -6,11 +6,21 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Ui, ve
 use equinox::dsp::fmt_db;
 use equinox::engine;
 use equinox::eqtext;
-use equinox::model::{Action, Band, Correction, FilterKind, Mode, Profile, Target, Tone};
+use equinox::model::{Action, BALANCE_LIMIT, Band, Correction, FilterKind, Mode, PREAMP_MIN, Profile, Target, Tone, preamp_max};
 use equinox::monitor::Monitor;
 
 use super::App;
 use super::theme::*;
+
+// Enter on a result already generates a click. Only a search-box submission
+// may fall back to the first match (single-line edits surrender focus on Enter).
+fn correction_pick<T>(search: &egui::Response, picked: Option<T>, first: Option<T>) -> Option<T> {
+    if picked.is_none() && (search.has_focus() || search.lost_focus()) && search.ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        first
+    } else {
+        picked
+    }
+}
 
 enum Banner {
     GetApo,
@@ -19,55 +29,104 @@ enum Banner {
     Hook,
     InstallOn(String, String),
     Rule(u64),
+    Download(u64),
     Following(String),
     Suggest(String, equinox::autoeq::Entry),
     SuggestMic(String, equinox::miclib::Mic),
     /// A newer release is out.
     Update(equinox::update::Release),
-    UpdateProgress(String, f32),
     /// Windows Voice Clarity is running on this microphone instead of the EQ.
     Enhancement(String, String),
+    /// "Equinox" isn't in Sound settings' Audio enhancements yet.
+    Pack,
 }
 
 impl App {
     pub fn eq_page(&mut self, ui: &mut Ui) {
         let mic = self.page == super::Page::Mic;
-        if mic && !self.target.is_mic() {
-            return self.no_microphones(ui);
-        }
         // Keep the selected target meaningful for the current mode.
         if !mic && self.st.mode == Mode::Global {
             self.target = Target::Global;
         }
         if mic {
             self.mic_row(ui);
+            if !self.target.is_mic() {
+                return self.no_microphones(ui);
+            }
+            if self.st.input_auto {
+                self.current_device_row(ui);
+            }
         } else {
             self.target_row(ui);
+            if self.st.mode == Mode::Auto {
+                self.current_device_row(ui);
+            }
         }
         ui.add_space(8.0);
+        if !mic && self.st.mode == Mode::Auto && !matches!(self.target, Target::Device(_)) {
+            ui.add_space(62.0);
+            ui.vertical_centered(|ui| {
+                heading(ui, "Waiting for a Windows playback device");
+                ui.label(RichText::new("Connect an output or select one in Windows Sound. Your assignments are saved.").color(DIM));
+            });
+            return;
+        }
         self.banners(ui);
+        let overridden = self.live().chain(&self.target) != self.st.chain(&self.target);
+        if overridden {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Automation overrides the saved EQ").color(self.accent));
+                segmented(ui, &mut self.show_saved, &[(false, "Live EQ"), (true, "Edit saved")], self.accent);
+            });
+        } else {
+            self.show_saved = false;
+        }
 
+        let compact = ui.available_width() < 962.0;
         let avail = ui.available_height();
         // The microphone's Input card has two more rows than the Output card.
         let auto_h = (avail - if mic { 336.0 } else { 318.0 }).clamp(220.0, 560.0);
-        let graph_h = if self.graph_h > 0.0 {
-            self.graph_h.clamp(160.0, (avail - 190.0).max(160.0))
-        } else {
-            auto_h
-        };
+        let max_h = (avail - 200.0).max(160.0);
+        let graph_h = if self.graph_h > 0.0 { self.graph_h } else { auto_h }.clamp(160.0, max_h);
         self.graph(ui, graph_h);
 
         // Splitter between the graph and the controls.
         let (bar, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::click_and_drag());
         splitter_grip(ui, &resp, bar, false, self.accent);
         if resp.dragged() {
-            self.graph_h = (graph_h + resp.drag_delta().y).clamp(160.0, (avail - 190.0).max(160.0));
+            self.graph_h = (graph_h + resp.drag_delta().y).clamp(160.0, max_h);
         }
         if resp.double_clicked() {
             self.graph_h = 0.0;
         }
         if resp.drag_stopped() || resp.double_clicked() {
             self.st.settings.graph_h = self.graph_h;
+        }
+
+        // A narrow or short window must keep all controls reachable, even
+        // with a large sidebar, multiple notices, or a tall graph.
+        if compact || ui.available_height() < 282.0 {
+            egui::ScrollArea::vertical()
+                .id_salt("compact-editor")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(244.0);
+                        self.controls(ui);
+                    });
+                    if ui.available_width() >= 710.0 {
+                        ui.columns(2, |cols| {
+                            self.correction_card(&mut cols[0]);
+                            self.output_card(&mut cols[1]);
+                        });
+                    } else {
+                        self.correction_card(ui);
+                        self.output_card(ui);
+                    }
+                });
+            return;
         }
 
         let h = ui.available_height();
@@ -110,83 +169,120 @@ impl App {
     fn no_microphones(&mut self, ui: &mut Ui) {
         ui.add_space(60.0);
         ui.vertical_centered(|ui| {
-            heading(ui, "No microphone found");
+            heading(
+                ui,
+                if self.st.input_auto {
+                    "Waiting for a Windows input device"
+                } else {
+                    "No microphone found"
+                },
+            );
             ui.add_space(6.0);
-            ui.label(RichText::new(if cfg!(windows) {
-                "Plug one in, or turn it on in Windows Sound settings, and it will show up here."
-            } else {
-                "Plug one in and it will show up here."
-            }).color(DIM));
+            let message = match (self.st.input_auto, cfg!(windows)) {
+                (true, true) => "Connect a microphone or choose a default input in Windows Sound. Your assignments are saved.",
+                (false, true) => "Plug one in, or turn it on in Windows Sound settings, and it will show up here.",
+                (_, false) => "Plug one in and it will show up here.",
+            };
+            ui.label(RichText::new(message).color(DIM));
         });
     }
 
     /// Microphone chips on the left, "Hear yourself" on the right.
     fn mic_row(&mut self, ui: &mut Ui) {
-        let Target::Mic(sel) = self.target.clone() else { return };
         ui.horizontal(|ui| {
+            // Easy Effects always processes the default microphone, so Linux has no mode to pick.
+            if cfg!(windows) && segmented(ui, &mut self.st.input_auto, &[(false, "Manual"), (true, "Auto")], self.accent) {
+                equinox::devices::link_new_inputs(&mut self.st, &self.mics);
+                self.monitor = None;
+                self.clear_eq_selection();
+                self.sync_target();
+            }
+            if self.st.input_auto
+                && ghost(ui, "Assign setups…")
+                    .on_hover_text("Choose the setup for each Windows input device")
+                    .clicked()
+            {
+                self.assignments_open = true;
+            }
+            let Target::Mic(sel) = self.target.clone() else { return };
             let listening = self.monitor.is_some();
-            let button_w = if listening { 300.0 } else { 170.0 };
-            let chips_w = (ui.available_width() - button_w - 12.0).max(120.0);
-            egui::ScrollArea::horizontal()
-                .id_salt("mics")
-                .max_width(chips_w)
-                .auto_shrink([false, true])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        // Plugged-in microphones, plus set-up ones and the one being shown.
-                        let shown: Vec<_> = self
-                            .mics
-                            .iter()
-                            .filter(|d| d.active || d.id == sel || self.st.mic(&d.id).is_some_and(|m| m.chain != equinox::model::Chain::FLAT))
-                            .cloned()
-                            .collect();
-                        for d in &shown {
-                            let shaped = self.st.mic(&d.id).is_some_and(|m| m.chain != equinox::model::Chain::FLAT);
-                            let dot = if !d.apo {
-                                WARN
-                            } else if shaped {
-                                self.accent
-                            } else {
-                                DIM
-                            };
-                            let label = format!("{}{}", if d.default { "▸ " } else { "" }, d.short());
-                            let mut tip = d.label();
-                            if d.default {
-                                tip += "\nDefault microphone";
-                            }
-                            tip += if shaped { "\nHas its own EQ" } else { "\nNo EQ yet" };
-                            if !d.apo {
-                                tip += "\nEqualizer APO not installed on this microphone";
-                            }
-                            if !d.active {
-                                tip += "\nUnplugged";
-                            }
-                            if chip(ui, d.id == sel, self.accent, &label, Some(dot)).on_hover_text(tip).clicked() {
-                                self.mic_sel = Some(d.id.clone());
-                                self.sel_band = None;
-                            }
+            let meter = listening && ui.available_width() > 425.0;
+            if !self.st.input_auto {
+                let button_w = if meter { 300.0 } else { 170.0 };
+                let chips_w = (ui.available_width() - button_w - 12.0).max(90.0);
+                self.mic_choices(ui, &sel, chips_w);
+            }
+            self.monitor_controls(ui, &sel, listening, meter);
+        });
+        if let Some(e) = self.monitor.as_ref().and_then(|m| m.error()) {
+            ui.label(RichText::new(e).size(11.5).color(BAD));
+        }
+    }
+
+    fn mic_choices(&mut self, ui: &mut Ui, sel: &str, chips_w: f32) {
+        egui::ScrollArea::horizontal()
+            .id_salt("mics")
+            .max_width(chips_w)
+            .auto_shrink([false, true])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Plugged-in microphones, plus set-up ones and the one being shown.
+                    let shown: Vec<_> = self
+                        .mics
+                        .iter()
+                        .filter(|d| d.active || d.id == sel || self.st.mic(&d.id).is_some_and(|m| m.chain != equinox::model::Chain::FLAT))
+                        .cloned()
+                        .collect();
+                    for d in &shown {
+                        let shaped = self.st.mic(&d.id).is_some_and(|m| m.chain != equinox::model::Chain::FLAT);
+                        let dot = if !d.apo {
+                            WARN
+                        } else if shaped {
+                            self.accent
+                        } else {
+                            DIM
+                        };
+                        let label = format!("{}{}", if d.default { "▸ " } else { "" }, d.short());
+                        let mut tip = d.label();
+                        if d.default {
+                            tip += "\nDefault microphone";
                         }
-                        let others: Vec<_> = self.mics.iter().filter(|d| !shown.iter().any(|s| s.id == d.id)).cloned().collect();
-                        if !others.is_empty() {
-                            egui::ComboBox::from_id_salt("more-mics")
-                                .selected_text(RichText::new(format!("+{} unplugged", others.len())).color(DIM))
-                                .width(130.0)
-                                .show_ui(ui, |ui| {
-                                    for d in others {
-                                        if ui.selectable_label(false, d.label()).clicked() {
-                                            self.mic_sel = Some(d.id.clone());
-                                        }
+                        tip += if shaped { "\nHas its own EQ" } else { "\nNo EQ yet" };
+                        if !d.apo {
+                            tip += "\nEqualizer APO not installed on this microphone";
+                        }
+                        if !d.active {
+                            tip += "\nUnplugged";
+                        }
+                        if chip(ui, d.id == sel, self.accent, &label, Some(dot)).on_hover_text(tip).clicked() {
+                            self.mic_sel = Some(d.id.clone());
+                            self.sel_band = None;
+                        }
+                    }
+                    let others: Vec<_> = self.mics.iter().filter(|d| !shown.iter().any(|s| s.id == d.id)).cloned().collect();
+                    if !others.is_empty() {
+                        egui::ComboBox::from_id_salt("more-mics")
+                            .selected_text(RichText::new(format!("+{} unplugged", others.len())).color(DIM))
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                for d in others {
+                                    if ui.selectable_label(false, d.label()).clicked() {
+                                        self.mic_sel = Some(d.id.clone());
                                     }
-                                });
-                        }
-                    });
+                                }
+                            });
+                    }
                 });
-            // "Hear yourself" needs the Windows audio session for now.
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !cfg!(windows) {
-                    return;
-                }
+            });
+    }
+
+    fn monitor_controls(&mut self, ui: &mut Ui, sel: &str, listening: bool, meter: bool) {
+        // "Hear yourself" needs the Windows audio session for now.
+        if !cfg!(windows) {
+            return;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = if listening { "■  Stop listening" } else { "🎧  Hear yourself" };
                 let text = RichText::new(label).size(13.0).family(semibold());
                 let button = if listening {
@@ -201,10 +297,10 @@ impl App {
                     self.monitor = if listening {
                         None
                     } else {
-                        Some(Monitor::start(&sel, self.st.settings.monitor_volume))
+                        Some(Monitor::start(sel, self.st.settings.monitor_volume))
                     };
                 }
-                if let Some(m) = &self.monitor {
+                if meter && let Some(m) = &self.monitor {
                     // Level meter: green, amber close to full scale.
                     let (r, _) = ui.allocate_exact_size(vec2(110.0, 6.0), Sense::hover());
                     ui.painter().rect_filled(r, 3.0, Color32::from_rgb(24, 24, 27));
@@ -217,10 +313,6 @@ impl App {
                     }
                 }
             });
-        });
-        if let Some(e) = self.monitor.as_ref().and_then(|m| m.error()) {
-            ui.label(RichText::new(e).size(11.5).color(BAD));
-        }
     }
 
     fn target_row(&mut self, ui: &mut Ui) {
@@ -240,17 +332,32 @@ impl App {
             if segmented(
                 ui,
                 &mut mode,
-                &[(Mode::Global, "One sound"), (Mode::PerDevice, "Per device")],
+                &[(Mode::Global, "One sound"), (Mode::PerDevice, "Per device"), (Mode::Auto, "Auto")],
                 self.accent,
             ) {
                 self.st.mode = mode;
-                self.target = match (mode, self.devices.iter().find(|d| d.default)) {
-                    (Mode::PerDevice, Some(d)) => Target::Device(d.id.clone()),
-                    _ => Target::Global,
-                };
+                equinox::devices::link_new_outputs(&mut self.st, &self.devices);
+                self.target = equinox::devices::output_target(mode, &self.devices);
                 self.sel_band = None;
+                self.drag_band = None;
+                self.setup_rename = None;
+                self.show_saved = false;
             }
             ui.add_space(8.0);
+            if self.st.mode == Mode::Auto {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ghost(ui, "Assign setups…")
+                        .on_hover_text("Choose the setup for each Windows playback device")
+                        .clicked()
+                    {
+                        self.assignments_open = true;
+                    }
+                    if ui.available_width() > 224.0 {
+                        ui.label(RichText::new("Follows Windows output").color(DIM).size(12.5));
+                    }
+                });
+                return;
+            }
             if self.st.mode == Mode::Global {
                 let out = self
                     .devices
@@ -258,12 +365,20 @@ impl App {
                     .find(|d| d.default)
                     .map(|d| format!("{}  {}", d.form.glyph(), d.label()))
                     .unwrap_or_default();
-                ui.label(
-                    RichText::new(format!("Applies to every output  ·  now playing on {out}"))
-                        .color(DIM)
-                        .size(12.5),
-                );
+                let text = format!("Applies to every output  ·  now playing on {out}");
+                ui.add(egui::Label::new(RichText::new(&text).color(DIM).size(12.5)).truncate())
+                    .on_hover_text(text);
                 return;
+            }
+            if let Target::Device(id) = &self.target
+                && self.st.owns_chain(&self.target)
+                && ui
+                    .button("Follow Default")
+                    .on_hover_text("Use the shared sound again. Saved setups stay in the sidebar.")
+                    .clicked()
+            {
+                self.st.follow_default(id);
+                self.sel_band = None;
             }
             egui::ScrollArea::horizontal()
                 .id_salt("targets")
@@ -311,7 +426,7 @@ impl App {
                             r.context_menu(|ui| {
                                 if own {
                                     if ui.button("Follow Default again").clicked() {
-                                        self.st.device_mut(&d.id, &d.label()).follow_global = true;
+                                        self.st.follow_default(&d.id);
                                         ui.close();
                                     }
                                 } else if ui.button("Give it its own sound").clicked() {
@@ -349,7 +464,6 @@ impl App {
         let mic = self.target.is_mic();
         match &self.update {
             super::UpdateState::Available(r) if !self.update_snoozed => list.push(Banner::Update(r.clone())),
-            super::UpdateState::Downloading(r, p) => list.push(Banner::UpdateProgress(r.version.clone(), *p)),
             _ => {}
         }
         let focus_dev = match &self.target {
@@ -369,13 +483,27 @@ impl App {
         if let Some(d) = focus_dev.as_ref().filter(|d| cfg!(windows) && mic && self.enh_blocked.contains(&d.id)) {
             list.push(Banner::Enhancement(d.id.clone(), d.label()));
         }
+        if mic && self.apo.is_some() && self.pack == equinox::effectpack::Status::Missing && !self.pack_snoozed {
+            list.push(Banner::Pack);
+        }
+        if !mic && let Some((id, _)) = &self.aeq.offer {
+            if self.st.active_setup == Some(*id)
+                || self.st.devices.iter().any(|d| d.active_setup == Some(*id))
+                || (self.st.mode == Mode::Auto && self.st.auto_outputs.iter().any(|d| d.setup == Some(*id)))
+                || self.st.setup(*id).is_none()
+            {
+                self.aeq.offer = None;
+            } else {
+                list.push(Banner::Download(*id));
+            }
+        }
         // Active rules that touch what's shown (rules only ever act on outputs).
-        for r in self.st.rules.iter().filter(|r| !mic && self.active_rules.contains(&r.id)) {
+        for r in self.st.rules.iter().rev().filter(|r| !mic && self.active_rules.contains(&r.id)) {
             let touches = match &r.action {
-                Action::UseProfile { target, .. } | Action::Strength { target, .. } => {
-                    *target == self.target || (*target == Target::Global && !self.st.owns_chain(&self.target))
+                Action::UseSetup { target, .. } | Action::UseProfile { target, .. } | Action::Strength { target, .. } => {
+                    (self.st.mode == Mode::Auto && *target == Target::Global) || self.st.owner(target) == self.st.owner(&self.target)
                 }
-                Action::Bypass { .. } => true,
+                Action::Bypass { .. } => self.bypass_rule() == Some(r.id),
             };
             if touches {
                 list.push(Banner::Rule(r.id));
@@ -406,6 +534,20 @@ impl App {
             }
         }
 
+        // Put actionable audio failures first. Keep extra notices available
+        // without pushing the graph out of the window.
+        list.sort_by_key(|banner| match banner {
+            Banner::Rule(_) => 1,
+            Banner::Following(_) => 2,
+            Banner::Suggest(..) | Banner::SuggestMic(..) => 3,
+            Banner::Update(_) => 4,
+            _ => 0,
+        });
+        let extra = list.len().saturating_sub(1);
+        if extra > 0 && !self.show_notices {
+            list.truncate(1);
+        }
+        egui::ScrollArea::vertical().id_salt("eq-notices").max_height(122.0).auto_shrink([false,true]).show(ui,|ui| {
         for b in list {
             match b {
                 Banner::GetApo if !cfg!(windows) => {
@@ -428,7 +570,6 @@ impl App {
                         format!("equinox isn't active on {dev} yet. One click sets it up (your old Equalizer APO config is backed up).");
                     match banner(ui, WARN, &msg, &["Set up", "Other devices…"]) {
                         Some(0) => {
-                            self.hook_apo();
                             let ctx = ui.ctx().clone();
                             self.start_apo_setup(&ctx, vec![id], vec![]);
                         }
@@ -464,11 +605,29 @@ impl App {
                         None => {}
                     }
                 }
+                Banner::Download(id) => {
+                    let Some((_,correction))=&self.aeq.offer else {continue};
+                    let Some(setup)=self.st.setup(id) else {continue};
+                    let msg=format!("{} finished downloading. Replace the correction in “{}” and keep the current setup playing?",correction.name,setup.name);
+                    match banner(ui,VIOLET,&msg,&["Apply to saved setup","Dismiss"]){
+                        Some(0) => {
+                            if let Some((_,c))=self.aeq.offer.take() && let Some(setup)=self.st.setups.iter_mut().find(|s|s.id==id) {
+                                setup.chain.correction=Some(c);
+                                self.notify("Saved correction to the original setup",false);
+                            }
+                        }
+                        Some(_) => self.aeq.offer=None,
+                        None=>{}
+                    }
+                }
                 Banner::Rule(id) => {
                     let Some(r) = self.st.rules.iter().find(|r| r.id == id) else {
                         continue;
                     };
                     let what = match &r.action {
+                        Action::UseSetup { setup, .. } => {
+                            format!("using setup {}", self.st.setup(*setup).map(|x| x.name.as_str()).unwrap_or("?"))
+                        }
                         Action::UseProfile { profile, .. } => {
                             format!("using {}", self.st.profile(*profile).map(|p| p.name.as_str()).unwrap_or("?"))
                         }
@@ -509,7 +668,7 @@ impl App {
                                     false,
                                 );
                             }
-                            self.st.detach_device(&dev, &name);
+                            if self.st.mode!=Mode::Auto {self.st.detach_device(&dev, &name);}
                             let t = Target::Device(dev.clone());
                             self.target = t.clone();
                             let ctx = ui.ctx().clone();
@@ -521,25 +680,15 @@ impl App {
                 }
                 Banner::Update(r) => {
                     let msg = format!(
-                        "equinox {} is available (you have {}). Updating takes a few seconds and keeps your settings.",
+                        "equinox {} is available upstream (you have {}). This fork doesn't self-update; merge the upstream changes and rebuild.",
                         r.version,
                         equinox::update::current_version()
                     );
-                    match banner(ui, self.accent, &msg, &["Update now", "Later"]) {
-                        Some(0) => {
-                            let ctx = ui.ctx().clone();
-                            self.install_update(&ctx);
-                        }
+                    match banner(ui, self.accent, &msg, &["View release", "Later"]) {
+                        Some(0) => ui.ctx().open_url(egui::OpenUrl::new_tab(equinox::update::RELEASES_PAGE)),
                         Some(_) => self.update_snoozed = true,
                         None => {}
                     }
-                }
-                Banner::UpdateProgress(version, p) => {
-                    let msg = format!(
-                        "Downloading equinox {version}… {:.0}%  ·  it restarts by itself when done.",
-                        p * 100.0
-                    );
-                    banner(ui, self.accent, &msg, &[]);
                 }
                 Banner::Enhancement(id, name) => {
                     let pack = equinox::enhance::pack_name(&id, true);
@@ -551,6 +700,17 @@ impl App {
                         self.run_repair(&ctx, vec![(id, name)]);
                     }
                 }
+                Banner::Pack => {
+                    let msg = "\"Equinox\" isn't in Windows Sound settings yet (your microphone > Audio enhancements). Add it so Windows runs only the EQ on your mic, without Voice Clarity or the driver's effects.";
+                    match banner(ui, WARN, msg, &["Add it", "Not now"]) {
+                        Some(0) => {
+                            let ctx = ui.ctx().clone();
+                            self.add_pack(&ctx);
+                        }
+                        Some(_) => self.pack_snoozed = true,
+                        None => {}
+                    }
+                }
                 Banner::SuggestMic(dev, m) => {
                     let name = self.target_name(&Target::Mic(dev.clone()));
                     let msg = format!(
@@ -559,7 +719,8 @@ impl App {
                     );
                     match banner(ui, VIOLET, &msg, &["Apply", "Not now"]) {
                         Some(0) => {
-                            self.st.mic_mut(&dev, &name).chain.correction = Some(m.correction());
+                            self.st.mic_mut(&dev, &name);
+                            self.st.chain_mut(&Target::Mic(dev)).correction = Some(m.correction());
                             self.st.mic_bypass = false;
                             self.notify(format!("{} correction applied", m.name), false);
                         }
@@ -569,6 +730,17 @@ impl App {
                 }
             }
             ui.add_space(6.0);
+        }
+        });
+        if extra > 0 {
+            let label = if self.show_notices {
+                "Show fewer notices".into()
+            } else {
+                format!("Show {extra} more")
+            };
+            if flat(ui, RichText::new(label).color(self.accent)).clicked() {
+                self.show_notices = !self.show_notices;
+            }
         }
     }
 
@@ -597,42 +769,40 @@ impl App {
         });
         ui.add_space(10.0);
         if self.st.settings.advanced {
-            self.bands_table(ui);
+            egui::ScrollArea::horizontal()
+                .id_salt("band-columns")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_min_width(578.0);
+                    self.bands_table(ui);
+                });
         } else {
             self.simple(ui);
         }
     }
 
+    /// Header row: which setup this is, and which preset its EQ curve started
+    /// from. Edits save into the setup by themselves.
     fn profile_bar(&mut self, ui: &mut Ui, pid: Option<u64>) {
         let mic = self.target.is_mic();
-        let name = pid
+        let preset = pid
             .and_then(|id| self.st.profile(id))
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Flat".into());
-        if let Some(buf) = &mut self.rename {
-            let r = ui.add(
-                egui::TextEdit::singleline(buf)
-                    .desired_width(190.0)
-                    .font(egui::FontId::new(14.0, semibold())),
-            );
-            r.request_focus();
-            let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-            if enter || r.lost_focus() {
-                let new = buf.trim().to_string();
-                if !new.is_empty()
-                    && let Some(p) = pid.and_then(|id| self.st.profile_mut(id))
-                {
-                    p.name = new;
-                }
-                self.rename = None;
-            } else if esc {
-                self.rename = None;
-            }
-            return;
+            .filter(|p| !p.private)
+            .map(|p| p.name.clone());
+        let w = ui.available_width();
+        if w >= 550.0
+            && let Some(s) = self.st.active_setup_for(&self.target).and_then(|id| self.st.setup(id))
+        {
+            ui.add_sized(
+                [w - 472.0, 28.0],
+                egui::Label::new(RichText::new(&s.name).size(14.0).family(semibold()).color(WHITE)).truncate(),
+            )
+            .on_hover_text(&s.name);
         }
-        egui::ComboBox::from_id_salt("profile")
-            .selected_text(RichText::new(&name).size(14.0).family(semibold()).color(WHITE))
-            .width(190.0)
+        egui::ComboBox::from_id_salt("preset")
+            .selected_text(RichText::new(preset.as_deref().unwrap_or("Custom")).size(13.5).color(WHITE))
+            .width((w-305.0).clamp(115.0,170.0))
+            .truncate()
             .height(420.0)
             .show_ui(ui, |ui| {
                 let list: Vec<(u64, String)> = self.st.profiles_for(mic).map(|p| (p.id, p.name.clone())).collect();
@@ -642,66 +812,45 @@ impl App {
                         self.sel_band = None;
                     }
                 }
-            });
-        ui.spacing_mut().item_spacing.x = 16.0;
-        let icon = |ui: &mut Ui, glyph: &str, tip: &str| flat(ui, RichText::new(glyph).size(15.0).color(DIM)).on_hover_text(tip).clicked();
-        let text_btn =
-            |ui: &mut Ui, label: &str, tip: &str| flat(ui, RichText::new(label).size(12.5).color(DIM)).on_hover_text(tip).clicked();
-        if icon(ui, "+", "New flat profile") {
-            let id = self.st.new_id();
-            let n = self.st.unique_name(if mic { "My voice" } else { "My sound" });
-            self.st.profiles.push(Profile {
-                id,
-                name: n.clone(),
-                tone: Tone::default(),
-                bands: vec![],
-                mic,
-            });
-            self.st.chain_mut(&self.target).profile = Some(id);
-            self.rename = Some(n);
-        }
-        if icon(ui, "⧉", "Duplicate") {
-            let src = pid.and_then(|id| self.st.profile(id)).cloned().unwrap_or(Profile {
-                id: 0,
-                name: "Flat".into(),
-                tone: Tone::default(),
-                bands: vec![],
-                mic,
-            });
-            let id = self.st.new_id();
-            let n = self.st.unique_name(&format!("{} copy", src.name));
-            self.st.profiles.push(Profile { id, name: n, mic, ..src });
-            self.st.chain_mut(&self.target).profile = Some(id);
-        }
-        if pid.is_some() && icon(ui, "✎", "Rename") {
-            self.rename = Some(name.clone());
-        }
-        if let Some(id) = pid
-            && self.st.profiles_for(mic).count() > 1
-            && icon(ui, "🗑", "Delete profile (Ctrl+Z brings it back)")
-        {
-            self.st.delete_profile(id);
-            let first = self.st.profiles_for(mic).next().map(|p| p.id);
-            self.st.chain_mut(&self.target).profile = first;
-            self.notify(format!("Deleted {name}"), false);
-        }
-        if text_btn(ui, "Import", "Import an EQ file (Equalizer APO, AutoEq, REW, CSV) as a profile") {
-            self.import(false);
-        }
-        if text_btn(ui, "Export", "Export the full chain as ParametricEQ.txt for other apps") {
-            self.export();
-        }
+            })
+            .response
+            .on_hover_text("Load a preset as this setup's EQ curve. It replaces the current curve (Ctrl+Z undoes it). Editing afterwards never changes the preset.");
+        ui.menu_button("EQ files", |ui| {
+            if ui
+                .button("Import EQ…")
+                .on_hover_text("Load a preset or correction from TXT or CSV")
+                .clicked()
+            {
+                ui.close();
+                self.import(false);
+            }
+            if ui
+                .button("Export EQ (.txt)…")
+                .on_hover_text("Filters and preamp only. Use setup backup to include balance and your setup name.")
+                .clicked()
+            {
+                ui.close();
+                self.export();
+            }
+        });
     }
 
     fn simple(&mut self, ui: &mut Ui) {
         let pid = self.st.chain(&self.target).profile.filter(|id| self.st.profile(*id).is_some());
         let mut tone = pid.and_then(|id| self.st.profile(id)).map(|p| p.tone).unwrap_or_default();
         let before = tone;
+        let show_chips = ui.available_width() >= 565.0;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            if !show_chips {
+                ui.add_space(((ui.available_width() - 332.0) / 2.0).max(0.0));
+            }
             for i in 0..4 {
                 fader(ui, tone.get_mut(i), 12.0, Tone::NAMES[i], Tone::HINTS[i], self.accent)
-                    .on_hover_text("Drag or scroll · Shift for fine · double-click to reset");
+                    .on_hover_text("Drag, or focus for arrows and scroll · Shift for fine · Home or double-click to reset");
+            }
+            if !show_chips {
+                return;
             }
             ui.add_space(14.0);
             let sep = ui.available_rect_before_wrap();
@@ -711,18 +860,20 @@ impl App {
             );
             ui.add_space(18.0);
             ui.vertical(|ui| {
-                caption(ui, "Presets");
+                caption(ui, "Presets (EQ curve)");
                 ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    let mic = self.target.is_mic();
-                    let list: Vec<(u64, String)> = self.st.profiles_for(mic).map(|p| (p.id, p.name.clone())).collect();
-                    for (id, n) in list {
-                        if chip(ui, pid == Some(id), self.accent, &n, None).clicked() {
-                            self.st.chain_mut(&self.target).profile = Some(id);
-                            self.sel_band = None;
+                egui::ScrollArea::vertical().id_salt("presets").max_height(190.0).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        let mic = self.target.is_mic();
+                        let list: Vec<(u64, String)> = self.st.profiles_for(mic).map(|p| (p.id, p.name.clone())).collect();
+                        for (id, n) in list {
+                            if chip(ui, pid == Some(id), self.accent, &n, None).clicked() {
+                                self.st.chain_mut(&self.target).profile = Some(id);
+                                self.sel_band = None;
+                            }
                         }
-                    }
+                    });
                 });
                 let missing = self.st.missing_starter_presets();
                 if !self.target.is_mic() && missing > 0 {
@@ -751,7 +902,7 @@ impl App {
             });
         });
         if tone != before {
-            let id = self.st.ensure_profile(&self.target);
+            let id = self.st.editable_profile(&self.target);
             if let Some(p) = self.st.profile_mut(id) {
                 p.tone = tone;
             }
@@ -759,14 +910,23 @@ impl App {
     }
 
     fn bands_table(&mut self, ui: &mut Ui) {
-        let pid = self.st.ensure_profile(&self.target);
-        let Some(mut bands) = self.st.profile(pid).map(|p| p.bands.clone()) else {
-            return;
-        };
-        let tone_on = self.st.profile(pid).is_some_and(|p| !p.tone.is_flat());
+        let profile = self.st.chain(&self.target).profile.and_then(|id| self.st.profile(id));
+        let mut bands = profile.map(|p| p.bands.clone()).unwrap_or_default();
+        let tone_on = profile.is_some_and(|p| !p.tone.is_flat());
         let mut remove = None;
         let cols = [34.0, 46.0, 120.0, 104.0, 96.0, 78.0];
         ui.horizontal(|ui| {
+            caption(ui, "Parametric bands");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ghost(ui, "+ Add band").clicked() {
+                    let f = suggest_free_freq(&bands);
+                    bands.push(Band::new(FilterKind::Peak, f, 0.0, 1.41));
+                    self.sel_band = Some(bands.len() - 1);
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.set_min_height(24.0);
             let origin = ui.cursor().min;
             let gap = ui.spacing().item_spacing.x;
             let mut x = origin.x;
@@ -780,20 +940,13 @@ impl App {
                 );
                 x += w + gap;
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ghost(ui, "+  Add band").clicked() {
-                    let f = suggest_free_freq(&bands);
-                    bands.push(Band::new(FilterKind::Peak, f, 0.0, 1.41));
-                    self.sel_band = Some(bands.len() - 1);
-                }
-            });
         });
         ui.add_space(2.0);
         let row_h = 30.0;
         egui::ScrollArea::vertical()
             .id_salt("bands")
             .auto_shrink([false, true])
-            .max_height(ui.available_height() - 22.0)
+            .max_height((ui.available_height() - 22.0).clamp(90.0, 380.0))
             .show(ui, |ui| {
                 for (i, b) in bands.iter_mut().enumerate() {
                     let sel = self.sel_band == Some(i);
@@ -821,7 +974,7 @@ impl App {
                             self.sel_band = Some(i);
                         }
                         ui.allocate_ui_with_layout(vec2(cols[1], 22.0), Layout::left_to_right(Align::Center), |ui| {
-                            switch(ui, &mut b.enabled, self.accent);
+                            switch(ui, &mut b.enabled, self.accent, &format!("Band {}", i + 1));
                         });
                         ui.allocate_ui_with_layout(vec2(cols[2], 24.0), Layout::left_to_right(Align::Center), |ui| {
                             egui::ComboBox::from_id_salt(("kind", i))
@@ -893,9 +1046,9 @@ impl App {
             bands.remove(i);
             self.sel_band = None;
         }
-        if let Some(p) = self.st.profile_mut(pid)
-            && p.bands != bands
-        {
+        if profile.map(|p| p.bands.as_slice()).unwrap_or_default() != bands.as_slice() {
+            let pid = self.st.editable_profile(&self.target);
+            let p = self.st.profile_mut(pid).unwrap();
             p.bands = bands;
             for b in &mut p.bands {
                 b.clamp();
@@ -905,11 +1058,15 @@ impl App {
 
     pub fn delete_selected_band(&mut self) {
         let Some(i) = self.sel_band else { return };
-        let Some(pid) = self.st.chain(&self.target).profile else { return };
-        if let Some(p) = self.st.profile_mut(pid)
-            && i < p.bands.len()
+        if self
+            .st
+            .chain(&self.target)
+            .profile
+            .and_then(|id| self.st.profile(id))
+            .is_some_and(|p| i < p.bands.len())
         {
-            p.bands.remove(i);
+            let id = self.st.editable_profile(&self.target);
+            self.st.profile_mut(id).unwrap().bands.remove(i);
         }
         self.sel_band = None;
     }
@@ -922,9 +1079,9 @@ impl App {
             ui.spacing_mut().item_spacing.y = 5.0;
             ui.set_width(ui.available_width());
             caption(ui, if mic { "Microphone correction" } else { "Headphone correction" });
-            let corr = self.st.chain(&self.target).correction.clone();
+            let corr = self.st.chain(&self.target).correction.as_ref().map(|c|(c.name.clone(),c.source.clone()));
             match corr {
-                Some(c) => {
+                Some((name,source)) => {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 16.0;
@@ -937,19 +1094,15 @@ impl App {
                             // Whatever room is left is for the name, cut with an ellipsis.
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.add(
-                                    egui::Label::new(RichText::new(&c.name).size(15.0).family(semibold()).color(WHITE))
+                                    egui::Label::new(RichText::new(&name).size(15.0).family(semibold()).color(WHITE))
                                         .truncate(),
                                 )
-                                .on_hover_text(&c.name);
+                                .on_hover_text(&name);
                             });
                         });
                     });
                     ui.label(
-                        RichText::new(if c.source.is_empty() {
-                            "Imported".to_string()
-                        } else {
-                            c.source.clone()
-                        })
+                        RichText::new(if source.is_empty() { "Imported".to_string() } else {source})
                         .size(11.5)
                         .color(DIM),
                     );
@@ -958,7 +1111,7 @@ impl App {
                         ui.allocate_ui_with_layout(vec2(62.0, 26.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.label(RichText::new("Strength").color(TEXT))
                         });
-                        hslider(ui, &mut s, 0.0..=150.0, VIOLET, Some(100.0), false, |v| format!("{v:.0} %"))
+                        hslider(ui, &mut s, 0.0..=150.0, VIOLET, Some(100.0), "Correction strength", |v| format!("{v:.0} %"))
                             .on_hover_text(if mic {
                                 "100% = the full correction. Lower keeps some of the microphone's character. Double-click resets."
                             } else {
@@ -998,7 +1151,8 @@ impl App {
     }
 
     fn output_card(&mut self, ui: &mut Ui) {
-        let cv = self.curves();
+        let cv = self.curves(false);
+        let live_cv = self.curves(true);
         let r = &cv.r;
         let mic = self.target.is_mic();
         card().inner_margin(14.0).show(ui, |ui| {
@@ -1007,30 +1161,39 @@ impl App {
             caption(ui, if mic { "Input" } else { "Output" });
             let mut auto = self.st.chain(&self.target).auto_preamp;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Preamp").color(TEXT));
+                ui.label(
+                    RichText::new(if self.live().chain(&self.target) != self.st.chain(&self.target) {
+                        "Saved preamp"
+                    } else {
+                        "Preamp"
+                    })
+                    .color(TEXT),
+                );
                 ui.label(RichText::new(fmt_db(r.preamp)).monospace().color(WHITE));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if switch(ui, &mut auto, self.accent)
+                    if switch(ui, &mut auto, self.accent, "Automatic preamp")
                         .on_hover_text("Lower the volume just enough that boosts can't clip")
                         .changed()
                     {
                         let ch = self.st.chain_mut(&self.target);
                         ch.auto_preamp = auto;
-                        ch.preamp = r.preamp;
+                        ch.preamp = r.preamp.clamp(PREAMP_MIN, preamp_max(mic));
                     }
                     ui.label(RichText::new("Auto").size(12.0).color(DIM));
                 });
             });
             if !auto {
                 let mut p = self.st.chain(&self.target).preamp;
-                // A quiet microphone can use real gain; outputs only ever need a cut.
-                let top = if mic { 24.0 } else { 6.0 };
-                if hslider(ui, &mut p, -24.0..=top, self.accent, Some(0.0), true, fmt_db).changed() {
+                // Both editors and the CLI use the same manual preamp range.
+                let top = preamp_max(mic);
+                if hslider(ui, &mut p, PREAMP_MIN..=top, self.accent, Some(0.0), "Preamp", fmt_db).changed() {
                     self.st.chain_mut(&self.target).preamp = (p * 10.0).round() / 10.0;
                 }
             }
+            let live = self.live();
+            let r = &live_cv.r;
             let margin = r.clip_margin();
-            let (c, t) = if self.st.bypassed(&self.target) {
+            let (c, t) = if live.bypassed(&self.target) {
                 (DIM, "Bypassed".to_string())
             } else if margin > 0.05 {
                 (BAD, format!("Can clip by {}: lower the preamp or turn on Auto", fmt_db(margin)))
@@ -1054,9 +1217,11 @@ impl App {
                     ui.allocate_ui_with_layout(vec2(62.0, 26.0), Layout::left_to_right(Align::Center), |ui| {
                         ui.label(RichText::new("Monitor").color(TEXT))
                     });
-                    hslider(ui, &mut v, 0.0..=200.0, self.accent, Some(100.0), false, |v| format!("{v:.0} %"))
-                        .on_hover_text("How loud \"Hear yourself\" plays back. It doesn't change what others hear.")
-                        .changed()
+                    hslider(ui, &mut v, 0.0..=200.0, self.accent, Some(100.0), "Monitor volume", |v| {
+                        format!("{v:.0} %")
+                    })
+                    .on_hover_text("How loud \"Hear yourself\" plays back. It doesn't change what others hear.")
+                    .changed()
                 });
                 if changed.inner {
                     self.st.settings.monitor_volume = (v / 100.0).clamp(0.0, 2.0);
@@ -1068,15 +1233,23 @@ impl App {
                 ui.allocate_ui_with_layout(vec2(62.0, 26.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.label(RichText::new("Balance").color(TEXT))
                 });
-                hslider(ui, &mut bal, -6.0..=6.0, self.accent, Some(0.0), true, |v| {
-                    if v.abs() < 0.05 {
-                        "center".into()
-                    } else if v > 0.0 {
-                        format!("R {v:.1}")
-                    } else {
-                        format!("L {:.1}", -v)
-                    }
-                })
+                hslider(
+                    ui,
+                    &mut bal,
+                    -BALANCE_LIMIT..=BALANCE_LIMIT,
+                    self.accent,
+                    Some(0.0),
+                    "Balance",
+                    |v| {
+                        if v.abs() < 0.05 {
+                            "center".into()
+                        } else if v > 0.0 {
+                            format!("R {v:.1}")
+                        } else {
+                            format!("L {:.1}", -v)
+                        }
+                    },
+                )
                 .on_hover_text("Fix a channel imbalance. Double-click to center.")
                 .changed()
             });
@@ -1208,6 +1381,8 @@ impl App {
                     for i in range {
                         let m = results[i];
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h - 4.0), Sense::click());
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), &m.name));
+                        focus_outline(ui, &resp, self.accent);
                         if resp.hovered() {
                             ui.painter().rect_filled(rect, 8.0, RAISED);
                         }
@@ -1233,7 +1408,7 @@ impl App {
                         );
                         let resp = if m.note.is_empty() { resp } else { resp.on_hover_text(&m.note) };
                         if resp.clicked() {
-                            pick = Some(m.clone());
+                            pick = Some(m);
                         }
                     }
                 });
@@ -1244,15 +1419,11 @@ impl App {
                         .color(DIM),
                 );
             }
-            if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && !q.is_empty()
-                && let Some(m) = results.first()
-            {
-                pick = Some((*m).clone());
-            }
-            if let Some(m) = pick {
+            let first = results.first().copied().filter(|_| !q.is_empty());
+            if let Some(m) = correction_pick(&r, pick, first) {
                 let name = self.target_name(&self.target);
-                self.st.mic_mut(&mic_id, &name).chain.correction = Some(m.correction());
+                self.st.mic_mut(&mic_id, &name);
+                self.st.chain_mut(&self.target).correction = Some(m.correction());
                 self.st.mic_bypass = false;
                 self.mlib.open = false;
                 self.notify(format!("{} correction applied", m.name), false);
@@ -1307,7 +1478,7 @@ impl App {
                 heading(ui, "Find your headphones");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if flat(ui, RichText::new("✕").color(DIM)).clicked() {
-                        self.aeq.open = false;
+                        self.aeq.close();
                     }
                 });
             });
@@ -1354,13 +1525,17 @@ impl App {
                 ui.label(RichText::new(e).color(BAD).size(12.0));
             }
             let q = self.aeq.query.trim().to_string();
-            let results: Vec<equinox::autoeq::Entry> = if q.is_empty() {
-                // Suggest what's connected first.
-                let mut v: Vec<_> = self.aeq.suggestions.values().cloned().collect();
-                v.dedup_by(|a, b| a.key() == b.key());
+            let results: Vec<&equinox::autoeq::Entry> = if q.is_empty() {
+                let mut v: Vec<_> = self.aeq.suggestions.values().collect();
+                v.sort_by_key(|e| e.key());
+                v.dedup_by_key(|e| e.key());
                 v
             } else {
-                equinox::autoeq::search(&idx, &q, 120).into_iter().cloned().collect()
+                let key = equinox::autoeq::normalize(&q);
+                if self.aeq.search.as_ref().is_none_or(|(last, _)| last != &key) {
+                    self.aeq.search = Some((key, equinox::autoeq::search_indices(&idx, &q, 120)));
+                }
+                self.aeq.search.as_ref().unwrap().1.iter().map(|&i| &idx[i]).collect()
             };
             if q.is_empty() {
                 caption(
@@ -1384,8 +1559,12 @@ impl App {
                 .auto_shrink([false, true])
                 .show_rows(ui, row_h, results.len(), |ui, range| {
                     for i in range {
-                        let e = &results[i];
+                        let e = results[i];
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h - 4.0), Sense::click());
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), format!("{} · {}", e.name, e.source_label()))
+                        });
+                        focus_outline(ui, &resp, self.accent);
                         if resp.hovered() {
                             ui.painter().rect_filled(rect, 8.0, RAISED);
                         }
@@ -1405,16 +1584,11 @@ impl App {
                             if best { self.accent } else { DIM },
                         );
                         if resp.clicked() {
-                            pick = Some(e.clone());
+                            pick = Some(e);
                         }
                     }
                 });
-            if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && let Some(e) = results.first()
-            {
-                pick = Some(e.clone());
-            }
-            if let Some(e) = pick
+            if let Some(e) = correction_pick(&r, pick, results.first().copied()).cloned()
                 && self.aeq.fetching.is_none()
             {
                 let t = self.target.clone();
@@ -1449,7 +1623,7 @@ impl App {
             });
         });
         if resp.should_close() {
-            self.aeq.open = false;
+            self.aeq.close();
         }
     }
 
@@ -1497,6 +1671,7 @@ impl App {
                 tone: Tone::default(),
                 bands: parsed.bands,
                 mic,
+                private: false,
             });
             self.st.chain_mut(&self.target).profile = Some(id);
             self.st.settings.advanced = true;
@@ -1604,4 +1779,42 @@ fn splitter_grip(ui: &Ui, resp: &egui::Response, rect: egui::Rect, vertical: boo
         };
         ui.painter().line_segment([a, b], Stroke::new(3.0, col));
     }
+}
+
+#[test]
+fn enter_respects_focus_in_both_correction_lists() {
+    // Both libraries use a single-line search field and clickable painted rows.
+    let press_enter = |focus: usize| {
+        let ctx = egui::Context::default();
+        let mut query = "studio".to_owned();
+        let mut selected = None;
+        for submit in [false, true] {
+            let mut input = egui::RawInput::default();
+            if submit {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                let search = ui.text_edit_singleline(&mut query);
+                let (_, first) = ui.allocate_exact_size(vec2(180.0, 36.0), Sense::click());
+                let (_, second) = ui.allocate_exact_size(vec2(180.0, 36.0), Sense::click());
+                let close = ui.button("Close");
+                if !submit {
+                    [&search, &first, &second, &close][focus].request_focus();
+                }
+                let pick = [first, second].iter().position(egui::Response::clicked);
+                selected = correction_pick(&search, pick, Some(0));
+            });
+            output.textures_delta.clear();
+        }
+        selected
+    };
+    assert_eq!(press_enter(0), Some(0));
+    assert_eq!(press_enter(2), Some(1));
+    assert_eq!(press_enter(3), None);
 }

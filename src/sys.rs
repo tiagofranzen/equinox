@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
-use windows::Win32::Media::Audio::{EDataFlow, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender};
+use windows::Win32::Media::Audio::{EDataFlow, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender};
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -42,15 +42,22 @@ pub fn endpoint_id(guid: &str, capture: bool) -> String {
     format!("{{0.0.{}.00000000}}.{guid}", if capture { 1 } else { 0 })
 }
 
+/// IMMDevice allocates the ID. Release it even if UTF-16 conversion fails.
+pub fn device_id(device: &IMMDevice) -> windows::core::Result<String> {
+    unsafe {
+        let ptr = device.GetId()?;
+        let text = ptr.to_string();
+        CoTaskMemFree(Some(ptr.0 as _));
+        text.map_err(|_| windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG))
+    }
+}
+
 fn default_endpoint(flow: EDataFlow) -> Option<String> {
     com_init();
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let dev = en.GetDefaultAudioEndpoint(flow, eConsole).ok()?;
-        let id = dev.GetId().ok()?;
-        let s = id.to_string().ok();
-        CoTaskMemFree(Some(id.0 as _));
-        s.map(|s| endpoint_guid(&s))
+        device_id(&dev).ok().map(|s| endpoint_guid(&s))
     }
 }
 
@@ -153,10 +160,43 @@ pub fn open_app() {
     }
 }
 
-pub fn start_agent() {
-    if !agent_running() {
-        let _ = std::process::Command::new(crate::paths::app_exe()).arg("--tray").spawn();
+pub fn start_agent() -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::Threading::{CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
+    use windows::core::PWSTR;
+    if agent_running() {
+        return Ok(());
     }
+    let exe = crate::paths::app_exe();
+    let mut args: Vec<u16> = "\""
+        .encode_utf16()
+        .chain(exe.as_os_str().encode_wide())
+        .chain("\" --tray\0".encode_utf16())
+        .collect();
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // Disable handle inheritance entirely. Redirecting just stdio still lets
+    // the long-lived tray keep a PowerShell pipeline open after eqx exits.
+    unsafe {
+        CreateProcessW(
+            &HSTRING::from(exe.as_os_str()),
+            Some(PWSTR(args.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &startup,
+            &mut process,
+        )?;
+        let _ = CloseHandle(process.hThread);
+        let _ = CloseHandle(process.hProcess);
+    }
+    Ok(())
 }
 
 /// Run something elevated (UAC prompt), e.g. the Equalizer APO device selector.
@@ -257,7 +297,7 @@ pub fn refresh_install() -> std::io::Result<()> {
     let was_running = agent_running();
     install()?;
     if was_running {
-        start_agent();
+        start_agent()?;
     }
     Ok(())
 }

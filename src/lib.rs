@@ -28,6 +28,8 @@ pub mod model;
 pub mod monitor;
 pub mod paths;
 pub mod presets;
+pub mod scope;
+pub mod store;
 #[cfg_attr(not(windows), path = "sys_linux.rs")]
 pub mod sys;
 pub mod update;

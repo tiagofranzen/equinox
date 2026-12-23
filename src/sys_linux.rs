@@ -96,7 +96,9 @@ pub fn open_app() {
 }
 
 /// There is no tray agent on Linux yet.
-pub fn start_agent() {}
+pub fn start_agent() -> std::io::Result<()> {
+    Ok(())
+}
 
 /// No elevation is needed: Easy Effects runs as the user.
 pub fn run_elevated(_path: &Path) -> bool {

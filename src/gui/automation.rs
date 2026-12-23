@@ -2,12 +2,38 @@
 
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, vec2};
 use equinox::devices::AudioDevice;
-use equinox::engine::parse_hhmm;
-use equinox::model::{Action, Mode, Rule, Target, Trigger};
+use equinox::engine::{action_issue, parse_hhmm};
+use equinox::model::{Action, Mode, Rule, State, Target, Trigger};
 use equinox::sys;
 
 use super::App;
 use super::theme::*;
+
+fn template_profile(state: &State, target: &Target, preferred: &str) -> Option<u64> {
+    let current = state.chain(target).profile;
+    state
+        .profiles_for(false)
+        .min_by_key(|p| (!p.name.eq_ignore_ascii_case(preferred), Some(p.id) != current))
+        .map(|p| p.id)
+}
+
+fn action_options(setup: Option<u64>, profile: Option<u64>) -> [Option<Action>; 4] {
+    [
+        setup.map(|setup| Action::UseSetup {
+            target: Target::Global,
+            setup,
+        }),
+        profile.map(|profile| Action::UseProfile {
+            target: Target::Global,
+            profile,
+        }),
+        Some(Action::Bypass { on: true }),
+        Some(Action::Strength {
+            target: Target::Global,
+            value: 0.5,
+        }),
+    ]
+}
 
 impl App {
     pub fn automation_page(&mut self, ui: &mut Ui) {
@@ -28,8 +54,7 @@ impl App {
                     ui.painter().circle_filled(r.center(), 3.5, WARN);
                     ui.label(RichText::new("Rules only run while this window is open.").size(12.5).color(DIM));
                     if ghost(ui, "Start background agent").clicked() {
-                        self.st.settings.agent = true;
-                        sys::start_agent();
+                        self.start_agent(super::AgentRequest::Start);
                     }
                 }
             });
@@ -37,29 +62,33 @@ impl App {
 
             caption(ui, "Add a rule");
             ui.horizontal_wrapped(|ui| {
-                let current = self.st.chain(&self.target).profile.or(self.st.profiles_for(false).next().map(|p| p.id)).unwrap_or(0);
-                let find = |s: &equinox::model::State, n: &str| s.find_profile(n).unwrap_or(current);
+                let preset_button = |ui: &mut Ui, title: &str, preferred: &str| {
+                    let profile = template_profile(&self.st, &self.target, preferred);
+                    let button = ui.add_enabled_ui(profile.is_some(), |ui| ghost(ui, title)).inner;
+                    let clicked = button.on_disabled_hover_text("Add an output profile first.").clicked();
+                    profile.filter(|_| clicked).map(|profile| Action::UseProfile { target: Target::Global, profile })
+                };
                 let mut add = None;
-                if ghost(ui, "🎧  When an output is selected").clicked() {
+                if let Some(action) = preset_button(ui, "🎧  When an output is selected", "") {
                     let dev = self.devices.iter().find(|d| d.form.is_headphone() && d.active).or(self.devices.iter().find(|d| d.default));
                     add = Some((
                         "Headphones".to_string(),
                         Trigger::DefaultDevice { device: dev.map(|d| d.id.clone()).unwrap_or_default() },
-                        Action::UseProfile { target: Target::Global, profile: current },
+                        action,
                     ));
                 }
-                if ghost(ui, "🌙  Night mode").clicked() {
+                if let Some(action) = preset_button(ui, "🌙  Night mode", "late night") {
                     add = Some((
                         "Night mode".into(),
                         Trigger::TimeRange { start: "22:00".into(), end: "07:00".into() },
-                        Action::UseProfile { target: Target::Global, profile: find(&self.st, "late night") },
+                        action,
                     ));
                 }
-                if ghost(ui, "🎮  While a game runs").clicked() {
+                if let Some(action) = preset_button(ui, "🎮  While a game runs", "footsteps") {
                     add = Some((
                         "Gaming".into(),
                         Trigger::AppRunning { exe: "cs2.exe".into() },
-                        Action::UseProfile { target: Target::Global, profile: find(&self.st, "footsteps") },
+                        action,
                     ));
                 }
                 if ghost(ui, "⏻  Bypass while an app runs").clicked() {
@@ -110,7 +139,7 @@ impl App {
                     self.st.settings.hotkeys = on;
                 }
                 ui.add_space(6.0);
-                for (k, d) in [("Ctrl + Alt + E", "Toggle EQ / bypass"), ("Ctrl + Alt + .", "Next profile"), ("Ctrl + Alt + ,", "Previous profile")] {
+                for (k, d) in [("Ctrl + Alt + E", "Toggle EQ / bypass"), ("Ctrl + Alt + .", "Next setup"), ("Ctrl + Alt + ,", "Previous setup")] {
                     ui.horizontal(|ui| {
                         ui.allocate_ui_with_layout(vec2(140.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.label(RichText::new(k).monospace().color(WHITE));
@@ -124,11 +153,13 @@ impl App {
 
     fn rule_card(&mut self, ui: &mut Ui, r: &mut Rule, i: usize, n: usize) -> RuleOp {
         let mut op = RuleOp::None;
-        let active = self.active_rules.contains(&r.id);
+        let active = self.active_rules.contains(&r.id) && action_issue(&self.st, &r.action).is_none();
         let devices: Vec<AudioDevice> = self.devices.clone();
-        // Rules act on outputs, so they offer output profiles.
+        // Rules act on outputs, so they offer output setups and profiles.
+        let setups: Vec<(u64, String)> = self.st.setups.iter().filter(|x| !x.mic).map(|x| (x.id, x.name.clone())).collect();
         let profiles: Vec<(u64, String)> = self.st.profiles_for(false).map(|p| (p.id, p.name.clone())).collect();
-        let per_device = self.st.mode == Mode::PerDevice;
+        let per_device = self.st.mode != Mode::Global;
+        let auto = self.st.mode == Mode::Auto;
         let accent = self.accent;
         let frame = if active {
             card().stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.5)))
@@ -138,7 +169,7 @@ impl App {
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                switch(ui, &mut r.enabled, accent);
+                switch(ui, &mut r.enabled, accent, &r.name);
                 ui.add(
                     egui::TextEdit::singleline(&mut r.name)
                         .frame(egui::Frame::NONE)
@@ -254,38 +285,41 @@ impl App {
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(vec2(46.0, 24.0), Layout::left_to_right(Align::Center), |ui| caption(ui, "Then"));
                 let kind = match r.action {
-                    Action::UseProfile { .. } => 0,
-                    Action::Bypass { .. } => 1,
-                    Action::Strength { .. } => 2,
+                    Action::UseSetup { .. } => 0,
+                    Action::UseProfile { .. } => 1,
+                    Action::Bypass { .. } => 2,
+                    Action::Strength { .. } => 3,
                 };
                 let mut k = kind;
-                let names = ["Use profile", "Bypass / force EQ", "Correction strength"];
+                let names = ["Use setup", "Use profile", "Bypass / force EQ", "Correction strength"];
+                let options = action_options(setups.first().map(|s| s.0), profiles.first().map(|p| p.0));
                 egui::ComboBox::from_id_salt(("act", r.id))
                     .width(170.0)
                     .selected_text(names[k])
                     .show_ui(ui, |ui| {
                         for (v, l) in names.iter().enumerate() {
-                            ui.selectable_value(&mut k, v, *l);
+                            ui.add_enabled_ui(options[v].is_some(), |ui| ui.selectable_value(&mut k, v, *l))
+                                .inner
+                                .on_disabled_hover_text(if v == 0 {
+                                    "Save an output setup in Output EQ first."
+                                } else {
+                                    "Add an output profile first."
+                                });
                         }
                     });
-                if k != kind {
-                    r.action = match k {
-                        0 => Action::UseProfile {
-                            target: Target::Global,
-                            profile: profiles.first().map(|p| p.0).unwrap_or(0),
-                        },
-                        1 => Action::Bypass { on: true },
-                        _ => Action::Strength {
-                            target: Target::Global,
-                            value: 0.5,
-                        },
-                    };
+                if k != kind
+                    && let Some(action) = &options[k]
+                {
+                    r.action = action.clone();
                 }
                 let target_combo = |ui: &mut Ui, t: &mut Target, salt: (&str, u64)| {
                     let label = |t: &Target| match t {
+                        Target::Global if auto => "Windows output".to_string(),
                         Target::Global if per_device => "Default".to_string(),
                         Target::Global => "All devices".to_string(),
-                        Target::Device(id) | Target::Mic(id) => devices
+                        Target::Mic(_) => "Choose output…".into(),
+                        Target::Device(id) if id.trim().is_empty() => "Choose output…".into(),
+                        Target::Device(id) => devices
                             .iter()
                             .find(|d| &d.id == id)
                             .map(|d| d.label())
@@ -305,16 +339,38 @@ impl App {
                         });
                 };
                 match &mut r.action {
-                    Action::UseProfile { target, profile } => {
-                        let name = profiles
+                    Action::UseSetup { target, setup } => {
+                        let name = setups
                             .iter()
-                            .find(|p| p.0 == *profile)
-                            .map(|p| p.1.clone())
-                            .unwrap_or("Choose…".into());
+                            .find(|s| s.0 == *setup)
+                            .map(|s| s.1.clone())
+                            .unwrap_or("Missing setup".into());
+                        egui::ComboBox::from_id_salt(("setup", r.id))
+                            .width(170.0)
+                            .selected_text(name)
+                            .show_ui(ui, |ui| {
+                                if setups.is_empty() {
+                                    ui.label("Save a setup in Output EQ first.");
+                                }
+                                for (id, n) in &setups {
+                                    ui.selectable_value(setup, *id, n);
+                                }
+                            });
+                        target_combo(ui, target, ("tgt", r.id));
+                    }
+                    Action::UseProfile { target, profile } => {
+                        let name = self
+                            .st
+                            .profile(*profile)
+                            .filter(|p| !p.mic)
+                            .map_or("Missing profile", |p| p.name.as_str());
                         egui::ComboBox::from_id_salt(("prof", r.id))
                             .width(170.0)
                             .selected_text(name)
                             .show_ui(ui, |ui| {
+                                if profiles.is_empty() {
+                                    ui.label("Add an output profile first.");
+                                }
                                 for (id, n) in &profiles {
                                     ui.selectable_value(profile, *id, n);
                                 }
@@ -327,7 +383,11 @@ impl App {
                     Action::Strength { target, value } => {
                         ui.allocate_ui_with_layout(vec2(220.0, 26.0), Layout::left_to_right(Align::Center), |ui| {
                             let mut v = *value * 100.0;
-                            if hslider(ui, &mut v, 0.0..=150.0, VIOLET, Some(100.0), false, |v| format!("{v:.0} %")).changed() {
+                            if hslider(ui, &mut v, 0.0..=150.0, VIOLET, Some(100.0), "Correction strength", |v| {
+                                format!("{v:.0} %")
+                            })
+                            .changed()
+                            {
                                 *value = v / 100.0;
                             }
                         });
@@ -335,6 +395,9 @@ impl App {
                     }
                 }
             });
+            if let Some(reason) = action_issue(&self.st, &r.action) {
+                ui.label(RichText::new(format!("Rule inactive. {reason}")).color(WARN));
+            }
         });
         op
     }
@@ -345,4 +408,29 @@ enum RuleOp {
     Remove,
     Up,
     Down,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actions_require_available_output_choices() {
+        let mut state = State::default();
+        let target = Target::Global;
+        let night = state.find_profile("late night").unwrap();
+        assert_eq!(template_profile(&state, &target, "Late Night"), Some(night));
+        let setup = state.add_setup(&target, "Studio");
+        let options = action_options(Some(setup), Some(night));
+        assert!(
+            options
+                .iter()
+                .all(|a| a.as_ref().is_some_and(|action| action_issue(&state, action).is_none()))
+        );
+        state.profiles.retain(|p| p.mic);
+        assert_eq!(template_profile(&state, &target, "late night"), None);
+        let options = action_options(None, None);
+        assert!(options[0].is_none() && options[1].is_none());
+        assert!(options[2].is_some() && options[3].is_some());
+    }
 }

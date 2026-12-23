@@ -19,7 +19,7 @@ use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
     ERole, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::core::{BOOL, GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, interface};
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
@@ -198,14 +198,8 @@ pub fn reload(guid: &str, capture: bool) -> Result<(), String> {
             .into_iter()
             .filter(|&role| {
                 en.GetDefaultAudioEndpoint(if capture { eCapture } else { eRender }, role)
-                    .and_then(|d| d.GetId())
-                    .is_ok_and(|p| {
-                        let same = p
-                            .to_string()
-                            .is_ok_and(|s| crate::sys::endpoint_guid(&s) == guid.to_ascii_lowercase());
-                        CoTaskMemFree(Some(p.0 as _));
-                        same
-                    })
+                    .and_then(|d| crate::sys::device_id(&d))
+                    .is_ok_and(|s| crate::sys::endpoint_guid(&s).eq_ignore_ascii_case(guid))
             })
             .collect()
     };

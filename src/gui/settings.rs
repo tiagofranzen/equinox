@@ -2,12 +2,139 @@
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Ui, vec2};
 use equinox::model::State;
+use equinox::scope::Source;
 use equinox::sys;
 
-use super::App;
 use super::theme::*;
+use super::{AgentRequest, App};
 
 impl App {
+    pub(super) fn accent_picker(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Accent").color(TEXT));
+        ui.horizontal_wrapped(|ui| {
+            for (name, rgb) in ACCENTS {
+                let [r, g, b] = rgb;
+                let color = Color32::from_rgb(r, g, b);
+                let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                let selected = self.st.settings.accent == rgb;
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), selected, name));
+                ui.painter().circle_filled(rect.center(), 10.0, color);
+                if selected || resp.has_focus() || resp.hovered() {
+                    let stroke = if selected { Stroke::new(2.0, WHITE) } else { Stroke::new(1.0, DIM) };
+                    ui.painter().circle_stroke(rect.center(), 13.0, stroke);
+                }
+                if resp.clicked() && !selected {
+                    self.set_accent(ui.ctx(), rgb);
+                }
+                resp.on_hover_text(format!("{name} · #{r:02X}{g:02X}{b:02X}"));
+            }
+            if let Some((name, _)) = ACCENTS.iter().find(|(_, rgb)| *rgb == self.st.settings.accent) {
+                ui.label(RichText::new(*name).size(12.5).color(TEXT));
+            }
+        });
+    }
+
+    fn rigol_audio(&mut self, ui: &mut Ui) {
+        let address = self.st.settings.scope.address;
+        let mut enabled = self.st.settings.scope.enabled && !self.scope_paused;
+        let note = match address {
+            Some(ip) => format!("Send display data to {ip} when the scope is in Audio mode."),
+            None => "Enter the scope’s local IPv4 address to connect.".to_string(),
+        };
+        ui.add_enabled_ui(address.is_some(), |ui| {
+            if switch_row(ui, &mut enabled, self.accent, "Send to Rigol", &note) {
+                self.st.settings.scope.enabled = enabled;
+                if enabled {
+                    self.start_agent(AgentRequest::ConnectRigol);
+                } else {
+                    self.save_changes();
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Source").color(TEXT));
+            if segmented(
+                ui,
+                &mut self.st.settings.scope.source,
+                &[(Source::Output, "Output"), (Source::Input, "Input")],
+                self.accent,
+            ) {
+                ui.ctx().request_repaint();
+            }
+            let name = match self.st.settings.scope.source {
+                Source::Output => "Windows playback",
+                Source::Input => "Windows default microphone",
+            };
+            ui.label(RichText::new(name).color(TEXT).size(12.5));
+        });
+        let (hint, color) = match self.st.settings.scope.source {
+            Source::Output => (
+                "Input uses the default microphone. Display data travels unencrypted on your local network.",
+                DIM,
+            ),
+            Source::Input => (
+                "When enabled, the tray sends microphone display data unencrypted, even with this window closed.",
+                WARN,
+            ),
+        };
+        ui.label(RichText::new(hint).size(12.5).color(color));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let mut text = self
+                .scope_edit
+                .clone()
+                .unwrap_or_else(|| address.map(|ip| ip.to_string()).unwrap_or_default());
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("Scope IPv4 address")
+                    .desired_width(160.0)
+                    .char_limit(15),
+            );
+            if input.changed() {
+                self.scope_edit = Some(text.clone());
+            }
+            let parse = equinox::scope::Settings::parse(&text);
+            let can_apply = parse.is_ok() && (parse.ok() != address || !enabled);
+            let apply = ui
+                .add_enabled_ui(can_apply, |ui| primary(ui, self.accent, "Connect"))
+                .inner
+                .clicked();
+            if can_apply && (apply || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) {
+                self.st.settings.scope.address = parse.ok();
+                self.st.settings.scope.enabled = true;
+                self.scope_edit = None;
+                self.start_agent(AgentRequest::ConnectRigol);
+            }
+            if self.scope_edit.is_some() && ghost(ui, "Cancel").clicked() {
+                self.scope_edit = None;
+            }
+            if self.scope_edit.is_some()
+                && let Err(error) = parse
+            {
+                ui.label(RichText::new(error).size(12.0).color(WARN));
+            }
+        });
+
+        if self.scope_paused {
+            ui.label(
+                RichText::new("Rigol paused after a settings error. Connect to resume sending.")
+                    .size(12.5)
+                    .color(WARN),
+            );
+        } else if self.st.settings.scope.enabled && !self.agent {
+            if ghost(ui, "Start tray agent").clicked() {
+                self.start_agent(AgentRequest::Start);
+            }
+        } else if self.st.settings.scope.enabled {
+            ui.label(
+                RichText::new("Check the Rigol Audio tray menu for connection status.")
+                    .size(12.0)
+                    .color(DIM),
+            );
+        }
+    }
+
     pub fn settings_page(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(ui, |ui| super::centered(ui, 780.0, |ui| {
@@ -17,27 +144,32 @@ impl App {
 
             section(ui, "General", |ui| {
                 let mut on = self.autostart;
-                if switch_row(ui, &mut on, self.accent, if cfg!(windows) { "Start with Windows" } else { "Apply EQ at login" }, if cfg!(windows) { "Runs the tray agent at sign-in. Equalizer APO keeps the EQ applied even without it." } else { "Starts Easy Effects with your equinox preset when you log in. The equinox window stays closed." }) {
-                    match sys::set_autostart(on) {
-                        Ok(()) => {
-                            self.autostart = sys::autostart_enabled();
-                            if on {
-                                self.st.settings.agent = true;
-                                sys::start_agent();
-                            }
+                let (title, hint) = if cfg!(windows) {
+                    ("Start with Windows", "Runs the tray agent at sign-in. Equalizer APO keeps the EQ applied even without it.")
+                } else {
+                    ("Apply EQ at login", "Starts Easy Effects with your equinox preset when you log in. The equinox window stays closed.")
+                };
+                if switch_row(ui, &mut on, self.accent, title, hint) {
+                    if on {
+                        self.start_agent(AgentRequest::StartWithWindows);
+                    } else {
+                        match sys::set_autostart(false) {
+                            Ok(()) => self.autostart = sys::autostart_enabled(),
+                            Err(e) => self.notify(format!("couldn't change startup: {e}"), true),
                         }
-                        Err(e) => self.notify(format!("couldn't change startup: {e}"), true),
                     }
                 }
                 let mut agent = self.st.settings.agent;
                 if switch_row(ui, &mut agent, self.accent, "Keep running in the tray", "Needed for automation rules and global hotkeys when this window is closed.") {
-                    self.st.settings.agent = agent;
                     if agent {
-                        sys::start_agent();
+                        self.start_agent(AgentRequest::Start);
+                    } else {
+                        self.st.settings.agent = false;
+                        self.save_changes();
                     }
                 }
                 let mut hk = self.st.settings.hotkeys;
-                if switch_row(ui, &mut hk, self.accent, "Global hotkeys", "Ctrl+Alt+E bypass · Ctrl+Alt+. / , next / previous profile") {
+                if switch_row(ui, &mut hk, self.accent, "Global hotkeys", "Ctrl+Alt+E bypass · Ctrl+Alt+. / , next / previous setup") {
                     self.st.settings.hotkeys = hk;
                 }
             });
@@ -55,7 +187,7 @@ impl App {
                 ui.label(RichText::new("Extra headroom").color(TEXT));
                 ui.label(RichText::new("Added on top of the auto preamp, for players or effects that push near 0 dBFS.").size(11.5).color(DIM));
                 let mut h = self.st.settings.headroom;
-                if hslider(ui, &mut h, 0.0..=6.0, self.accent, Some(0.0), false, |v| format!("{v:.1} dB")).changed() {
+                if hslider(ui, &mut h, 0.0..=6.0, self.accent, Some(0.0), "Extra headroom", |v| format!("{v:.1} dB")).changed() {
                     self.st.settings.headroom = (h * 10.0).round() / 10.0;
                 }
             });
@@ -97,21 +229,7 @@ impl App {
                     });
                 });
                 ui.add_space(4.0);
-                ui.label(RichText::new("Accent").color(TEXT));
-                ui.horizontal(|ui| {
-                    for rgb in ACCENTS {
-                        let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                        let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-                        let sel = self.st.settings.accent == rgb;
-                        ui.painter().circle_filled(r.center(), 10.0, c);
-                        if sel {
-                            ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(1.5, WHITE));
-                        }
-                        if resp.clicked() {
-                            self.set_accent(&ctx, rgb);
-                        }
-                    }
-                });
+                self.accent_picker(ui);
             });
 
             section(ui, "Profiles", |ui| {
@@ -153,6 +271,10 @@ impl App {
                 }
             });
 
+            if cfg!(windows) {
+                section(ui, "Rigol Audio", |ui| self.rigol_audio(ui));
+            }
+
             #[cfg(windows)]
             section(ui, "Equalizer APO", |ui| match self.apo.clone() {
                 None => {
@@ -170,6 +292,13 @@ impl App {
                     if !self.foreign.is_empty() {
                         kv(ui, "Also active", &self.foreign.join(", "));
                     }
+                    use equinox::effectpack::Status;
+                    let pack = match &self.pack {
+                        Status::Installed => "Installed (microphones only, like Voice Clarity)".to_string(),
+                        Status::Missing => "Not installed".to_string(),
+                        Status::Unsupported(why) => format!("Not available: {why}"),
+                    };
+                    kv(ui, "\"Equinox\" in Sound settings", &pack);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if !self.hooked {
@@ -188,6 +317,25 @@ impl App {
                         if ghost(ui, "Choose devices…").on_hover_text("Pick which outputs and microphones get the EQ").clicked() {
                             self.open_picker(None);
                         }
+                        match self.pack {
+                            equinox::effectpack::Status::Missing => {
+                                if primary(ui, self.accent, "Add \"Equinox\" to Sound settings")
+                                    .on_hover_text("Adds it to your microphone's Audio enhancements box and selects it (one admin prompt)")
+                                    .clicked()
+                                {
+                                    self.add_pack(&ctx);
+                                }
+                            }
+                            equinox::effectpack::Status::Installed => {
+                                if ghost(ui, "Repair Sound settings entry")
+                                    .on_hover_text("Missing from Audio enhancements? Restarts Windows audio so it's listed, and selects it on your EQ'd microphones (one admin prompt)")
+                                    .clicked()
+                                {
+                                    self.add_pack(&ctx);
+                                }
+                            }
+                            equinox::effectpack::Status::Unsupported(_) => {}
+                        }
                         if ghost(ui, "Open folder").clicked() {
                             sys::open_path(&a.config);
                         }
@@ -198,7 +346,7 @@ impl App {
             #[cfg(windows)]
             section(ui, "Updates", |ui| {
                 let mut au = self.st.settings.auto_update;
-                if switch_row(ui, &mut au, self.accent, "Check for updates when equinox starts", "Asks GitHub for the latest release. Nothing is installed until you click Update.") {
+                if switch_row(ui, &mut au, self.accent, "Check for updates when equinox starts", "Asks GitHub for the latest release. This fork only warns; it never installs updates.") {
                     self.st.settings.auto_update = au;
                 }
                 let version = equinox::update::current_version();
@@ -206,8 +354,7 @@ impl App {
                     super::UpdateState::Idle => (format!("You have equinox {version}."), Some("Check now")),
                     super::UpdateState::Checking => ("Asking GitHub for the latest release…".to_string(), None),
                     super::UpdateState::UpToDate => (format!("equinox {version} is the latest release."), Some("Check again")),
-                    super::UpdateState::Available(r) => (format!("equinox {} is available (you have {version}).", r.version), Some("Update now")),
-                    super::UpdateState::Downloading(r, p) => (format!("Downloading equinox {}… {:.0}%", r.version, p * 100.0), None),
+                    super::UpdateState::Available(r) => (format!("equinox {} is available upstream (you have {version}). This fork doesn't self-update.", r.version), Some("View release")),
                     super::UpdateState::Failed(e) => (format!("Update failed: {e}"), Some("Try again")),
                 };
                 ui.horizontal(|ui| {
@@ -218,7 +365,7 @@ impl App {
                             let clicked = if available { primary(ui, self.accent, b).clicked() } else { ghost(ui, b).clicked() };
                             if clicked {
                                 if available {
-                                    self.install_update(&ctx);
+                                    ctx.open_url(egui::OpenUrl::new_tab(equinox::update::RELEASES_PAGE));
                                 } else {
                                     self.check_update(&ctx, true);
                                 }
@@ -290,14 +437,14 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(eqx.display().to_string()).monospace().size(11.5).color(DIM));
-                    if flat(ui, RichText::new("Copy path").size(11.5).color(self.accent)).clicked() {
+                    if flat(ui, RichText::new("Copy path").size(11.5).color(accent_text(self.accent))).clicked() {
                         ctx.copy_text(eqx.display().to_string());
                         self.notify("Copied", false);
                     }
                     if let Some(dir) = eqx.parent() {
                         if sys::on_user_path(dir) {
                             ui.label(RichText::new("· on PATH").size(11.5).color(GOOD));
-                        } else if flat(ui, RichText::new("Add to PATH").size(11.5).color(self.accent))
+                        } else if flat(ui, RichText::new("Add to PATH").size(11.5).color(accent_text(self.accent)))
                             .on_hover_text("Lets you type eqx in any new terminal")
                             .clicked()
                         {

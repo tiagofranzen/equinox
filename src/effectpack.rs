@@ -143,8 +143,14 @@ try {
 } finally {
   Remove-Item "Cert:\LocalMachine\My\$($cert.Thumbprint)" -DeleteKey -ErrorAction SilentlyContinue
 }
-& pnputil.exe /add-driver "$dir\fx\equinox-fx.inf" /install | Out-Null
-& pnputil.exe /add-driver "$dir\ext\equinox-ext.inf" /install | Out-Null
+foreach ($n in 'fx','ext') {
+  $o = & pnputil.exe /add-driver "$dir\$n\equinox-$n.inf" /install 2>&1 | Out-String
+  # 0 done, 259 nothing newer to install, 3010 done once Windows restarts.
+  if ($LASTEXITCODE -notin 0,259,3010) {
+    $last = ($o -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
+    throw "pnputil refused the $n package (exit $LASTEXITCODE): $last"
+  }
+}
 $key = $null
 for ($i = 0; $i -lt 50 -and -not $key; $i++) {
   Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{5989fce8-9cd0-467d-8a6a-5419e31529d4}' -ErrorAction SilentlyContinue | ForEach-Object {
@@ -152,7 +158,11 @@ for ($i = 0; $i -lt 50 -and -not $key; $i++) {
   }
   if (-not $key) { Start-Sleep -Milliseconds 200 }
 }
-if (-not $key) { throw 'the effect pack did not install' }
+if (-not $key) {
+  $d = Get-PnpDevice -Class AudioProcessingObject -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like '*EQUINOXEFFECTPACK*' } | Select-Object -First 1
+  if ($d) { throw "its component is there but didn't start ($($d.Status), $($d.Problem))" }
+  throw 'Windows never created its component device'
+}
 $acl = Get-Acl $key
 $users = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-545'
 $acl.AddAccessRule((New-Object Security.AccessControl.RegistryAccessRule($users, 'QueryValues,SetValue', 'None', 'None', 'Allow')))
@@ -170,12 +180,44 @@ fn windows_build() -> u32 {
 
 /// This Windows can list effect packs and this build can install ours.
 pub fn supported() -> bool {
-    cfg!(target_arch = "x86_64") && windows_build() >= MIN_BUILD
+    unsupported_reason().is_none()
+}
+
+/// Why "Equinox" can't be offered in Sound settings on this PC, if it can't.
+pub fn unsupported_reason() -> Option<String> {
+    if !cfg!(target_arch = "x86_64") {
+        return Some("needs the 64-bit equinox (equinox.exe, not equinox-x86.exe)".into());
+    }
+    let build = windows_build();
+    (build < MIN_BUILD).then(|| format!("needs Windows 11 24H2 or later (this PC is build {build})"))
+}
+
+/// Where the "Equinox" entry in Sound settings stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Installed. Windows lists it once the audio service has restarted.
+    Installed,
+    /// This PC can have it, but it isn't installed.
+    Missing,
+    /// This PC can't have it, and why.
+    Unsupported(String),
+}
+
+pub fn status() -> Status {
+    if installed() {
+        Status::Installed
+    } else if let Some(why) = unsupported_reason() {
+        Status::Unsupported(why)
+    } else {
+        Status::Missing
+    }
 }
 
 /// Registry path (under HKLM) of the installed pack's registration.
 fn registration() -> Option<String> {
-    let class = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(APO_CLASS, KEY_READ).ok()?;
+    let class = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(APO_CLASS, KEY_READ)
+        .ok()?;
     class.enum_keys().flatten().find_map(|sub| {
         let k = class.open_subkey_with_flags(&sub, KEY_READ).ok()?;
         let id: String = k.get_value("MatchingDeviceId").ok()?;
@@ -193,8 +235,8 @@ pub fn install() -> Result<(), String> {
     if installed() {
         return Ok(());
     }
-    if !supported() {
-        return Err("needs 64-bit Windows 11 24H2 or later".into());
+    if let Some(why) = unsupported_reason() {
+        return Err(why);
     }
     let dir = std::env::temp_dir().join(format!("equinox-pack-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -216,7 +258,7 @@ pub fn install() -> Result<(), String> {
     let out = out.map_err(|e| format!("couldn't run PowerShell: {e}"))?;
     if !installed() {
         let err = String::from_utf8_lossy(&out.stderr);
-        let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("unknown error");
+        let line = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("unknown error");
         return Err(format!("Windows didn't take the effect pack: {line}"));
     }
     Ok(())
@@ -274,7 +316,7 @@ pub fn sync_name(state: &crate::model::State) {
             .mics
             .iter()
             .find(|m| crate::enhance::equinox_selected(&m.id, true))
-            .and_then(|m| eq_name(state, &m.chain))
+            .and_then(|m| eq_name(state, state.chain(&crate::model::Target::Mic(m.id.clone()))))
     };
     let _ = set_name(&display_name(eq.as_deref()));
 }

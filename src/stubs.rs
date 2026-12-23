@@ -40,9 +40,32 @@ pub mod apo_setup {
         pub devices: Vec<DeviceResult>,
         pub error: Option<String>,
         pub reboot_suggested: bool,
+        pub pack_error: Option<String>,
+        pub pack_ready: bool,
     }
 
-    pub fn setup(_install: &[String], _uninstall: &[String]) -> Report {
+    impl Report {
+        pub fn installed_any(&self, _requested: &[String]) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    pub enum SetupError {
+        Cancelled,
+        Failed(String),
+    }
+
+    impl std::fmt::Display for SetupError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(match self {
+                Self::Cancelled => "Device setup cancelled. No changes were made.",
+                Self::Failed(message) => message,
+            })
+        }
+    }
+
+    pub fn setup(_install: &[String], _uninstall: &[String], _pack: bool) -> Report {
         Report {
             error: Some(super::NA.into()),
             ..Default::default()
@@ -59,8 +82,12 @@ pub mod apo_setup {
 
     pub fn elevated_main(_args: &[String]) {}
 
-    pub fn run_elevated(_install: &[String], _uninstall: &[String], _installer: Option<&std::path::Path>) -> Result<Report, String> {
-        Err(super::NA.into())
+    pub fn run_elevated(_install: &[String], _uninstall: &[String], _installer: Option<&std::path::Path>) -> Result<Report, SetupError> {
+        Err(SetupError::Failed(super::NA.into()))
+    }
+
+    pub fn run_elevated_pack(_mics: &[String]) -> Result<Report, SetupError> {
+        Err(SetupError::Failed(super::NA.into()))
     }
 }
 
@@ -102,6 +129,17 @@ pub mod effectpack {
     pub const BASE_NAME: &str = "Equinox";
     pub fn supported() -> bool {
         false
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Status {
+        Installed,
+        Missing,
+        Unsupported(String),
+    }
+
+    pub fn status() -> Status {
+        Status::Unsupported(super::NA.into())
     }
     pub fn installed() -> bool {
         false

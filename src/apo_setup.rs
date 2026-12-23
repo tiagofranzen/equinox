@@ -94,6 +94,25 @@ pub struct Report {
     pub devices: Vec<DeviceResult>,
     pub error: Option<String>,
     pub reboot_suggested: bool,
+    /// "Equinox" couldn't be added to Sound settings' Audio enhancements.
+    #[serde(default)]
+    pub pack_error: Option<String>,
+    /// "Equinox" was asked for and is installed now.
+    #[serde(default)]
+    pub pack_ready: bool,
+}
+
+impl Report {
+    /// A failed removal may also leave a device installed. Only a requested
+    /// installation can opt the user into loading our configuration.
+    pub fn installed_any(&self, requested: &[String]) -> bool {
+        self.error.is_none()
+            && self.pack_error.is_none()
+            && self
+                .devices
+                .iter()
+                .any(|d| d.installed && d.verified != Some(false) && requested.iter().any(|id| id.eq_ignore_ascii_case(&d.guid)))
+    }
 }
 
 /// What we know about one endpoint's effect registration.
@@ -602,7 +621,9 @@ fn test(devs: &[&Dev], modes: &HashMap<String, Mode>) -> HashMap<String, Probe> 
 }
 
 /// The whole job: uninstall, install, restart audio, verify, auto-adjust modes.
-pub fn setup(install_guids: &[String], uninstall_guids: &[String]) -> Report {
+/// `pack`: install "Equinox" for Sound settings even if no microphone is
+/// being set up (the "add it" / "repair" button).
+pub fn setup(install_guids: &[String], uninstall_guids: &[String], pack: bool) -> Report {
     let mut rep = Report::default();
     let Some(apo) = crate::apo::detect() else {
         rep.error = Some("Equalizer APO is not installed".into());
@@ -626,12 +647,12 @@ pub fn setup(install_guids: &[String], uninstall_guids: &[String]) -> Report {
     // "Equinox" in the microphone's Audio enhancements box (Windows 11 24H2+).
     // The audio service restart below makes Windows offer it.
     let mut pack_error = None;
-    if crate::effectpack::supported()
-        && install_guids.iter().any(|g| load(g).is_ok_and(|d| d.input))
-        && let Err(e) = crate::effectpack::install()
-    {
-        pack_error = Some(e);
+    let wants_pack = pack || install_guids.iter().any(|g| load(g).is_ok_and(|d| d.input));
+    if wants_pack && (pack || crate::effectpack::supported()) {
+        pack_error = crate::effectpack::install().err();
     }
+    rep.pack_error = pack.then(|| pack_error.clone()).flatten();
+    rep.pack_ready = pack && crate::effectpack::installed();
 
     let mut modes: HashMap<String, Mode> = HashMap::new();
     let mut remaining: HashMap<String, Vec<Mode>> = HashMap::new();
@@ -679,7 +700,7 @@ pub fn setup(install_guids: &[String], uninstall_guids: &[String]) -> Report {
         rep.devices.push(r);
     }
 
-    if install_guids.is_empty() && uninstall_guids.is_empty() {
+    if install_guids.is_empty() && uninstall_guids.is_empty() && !(pack && rep.pack_ready) {
         return rep;
     }
     if let Err(e) = restart_audio_service() {
@@ -795,7 +816,9 @@ pub fn loaded_stages(guid: &str, input: bool) -> (bool, bool) {
     let (mut pre, mut post) = (false, false);
     let deadline = Instant::now() + Duration::from_secs(3);
     while let Ok(m) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&m) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&m) else {
+            continue;
+        };
         if v["deviceGuid"].as_str().unwrap_or("").to_ascii_lowercase() == guid && v["phase"] == "Initialize" {
             pre |= v["stage"] == "PreMix";
             post |= v["stage"] == "PostMix";
@@ -818,73 +841,180 @@ const EAPO_X86: (&str, &str) = (
     "15bdaba028b8a7805e17805e4596c27ab240381b5d5044cf247fa80717341b35",
 );
 
-/// Download and verify the Equalizer APO installer for this machine.
-pub fn download_equalizer_apo() -> Result<std::path::PathBuf, String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let (url, sha) = match std::env::consts::ARCH {
-        "x86_64" => EAPO_X64,
-        "x86" => EAPO_X86,
-        other => return Err(format!("Equalizer APO isn't available for {other} Windows")),
-    };
-    let dir = std::env::temp_dir().join("equinox-setup");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(if sha == EAPO_X64.1 {
+fn installer_info() -> Result<(&'static str, &'static str), String> {
+    match std::env::consts::ARCH {
+        "x86_64" => Ok(EAPO_X64),
+        "x86" => Ok(EAPO_X86),
+        other => Err(format!("Equalizer APO isn't available for {other} Windows")),
+    }
+}
+
+fn installer_path() -> std::path::PathBuf {
+    let name = if cfg!(target_arch = "x86_64") {
         "EqualizerAPO-x64-1.4.2.exe"
     } else {
         "EqualizerAPO-x86-1.4.2.exe"
-    });
-    let verify = |bytes: &[u8]| Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>() == sha;
-    if std::fs::read(&path).is_ok_and(|b| verify(&b)) {
+    };
+    std::env::temp_dir().join("equinox-setup").join(name)
+}
+
+fn verified_installer(input: impl io::Read) -> Result<Vec<u8>, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let (_, expected) = installer_info()?;
+    let mut bytes = Vec::new();
+    input.take((64 << 20) + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > 64 << 20 || Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>() != expected {
+        return Err("The Equalizer APO installer failed verification and was not run.".into());
+    }
+    Ok(bytes)
+}
+
+/// Download and verify the Equalizer APO installer for this machine.
+pub fn download_equalizer_apo() -> Result<std::path::PathBuf, String> {
+    let (url, _) = installer_info()?;
+    let path = installer_path();
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    if std::fs::File::open(&path).is_ok_and(|f| verified_installer(f).is_ok()) {
         return Ok(path);
     }
     let resp = ureq::get(url)
         .timeout(Duration::from_secs(300))
         .call()
         .map_err(|e| format!("download failed: {e}"))?;
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(64 << 20)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("download failed: {e}"))?;
-    if !verify(&bytes) {
-        return Err("the downloaded Equalizer APO installer didn't match its checksum, so it wasn't run".into());
-    }
+    let bytes = verified_installer(resp.into_reader())?;
     std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
-/// Elevated entry point: `equinox.exe --apo-setup <report.json> +{guid} -{guid} ...`.
-pub fn elevated_main(args: &[String]) {
-    let Some(out) = args.first() else { return };
-    if let Some(installer) = args[1..].iter().find_map(|a| a.strip_prefix('@')) {
-        // Silent install of Equalizer APO itself, then carry on with the devices.
-        let ok = std::process::Command::new(installer).arg("/S").status().is_ok_and(|s| s.success());
-        if !ok || crate::apo::detect().is_none() {
-            let rep = Report {
-                error: Some("Equalizer APO's installer didn't finish".into()),
-                ..Default::default()
-            };
-            let _ = std::fs::write(out, serde_json::to_string(&rep).unwrap_or_default());
-            return;
+// Verify again after elevation and execute only the checked bytes in a fresh
+// directory under Program Files. Never run a user-supplied path or its siblings.
+fn install_verified() -> Result<(), String> {
+    use std::io::Write;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    let bytes = verified_installer(std::fs::File::open(installer_path()).map_err(|e| e.to_string())?)?;
+    let root = unsafe {
+        let ptr = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None).map_err(|e| e.to_string())?;
+        let path = ptr.to_string();
+        CoTaskMemFree(Some(ptr.0 as _));
+        path.map_err(|e| e.to_string())?
+    };
+    let dir = Path::new(&root).join(format!("Equinox-Setup-{}", std::process::id()));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let exe = dir.join("EqualizerAPO.exe");
+    let result = (|| -> io::Result<_> {
+        std::fs::File::create_new(&exe)?.write_all(&bytes)?;
+        std::process::Command::new(&exe).current_dir(&dir).arg("/S").status()
+    })();
+    let _ = std::fs::remove_file(exe);
+    let _ = std::fs::remove_dir(dir);
+    if !result.map_err(|e| e.to_string())?.success() || crate::apo::detect().is_none() {
+        return Err("Equalizer APO's installer didn't finish".into());
+    }
+    Ok(())
+}
+
+fn endpoint_id(id: &str) -> bool {
+    id.len() == 38
+        && id.bytes().enumerate().all(|(i, c)| match i {
+            0 => c == b'{',
+            37 => c == b'}',
+            9 | 14 | 19 | 24 => c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+fn report_path_ok(out: &Path) -> bool {
+    let Some((pid, stamp)) = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|s| s.strip_prefix("equinox-apo-"))
+        .and_then(|s| s.strip_suffix(".json"))
+        .and_then(|s| s.split_once('-'))
+    else {
+        return false;
+    };
+    out.parent() == Some(std::env::temp_dir().as_path()) && pid.parse::<u32>().is_ok() && stamp.parse::<u128>().is_ok()
+}
+
+fn run_setup(args: &[String]) -> Result<Report, String> {
+    let mut install = vec![];
+    let mut remove = vec![];
+    let mut download = false;
+    let mut pack = false;
+    for arg in args {
+        match arg.as_str() {
+            PACK_ARG if !pack => pack = true,
+            INSTALL_ARG if !download => download = true,
+            s if s.strip_prefix('+').is_some_and(endpoint_id) => install.push(s[1..].to_ascii_lowercase()),
+            s if s.strip_prefix('-').is_some_and(endpoint_id) => remove.push(s[1..].to_ascii_lowercase()),
+            _ => return Err("Invalid device setup request".into()),
         }
     }
-    let install: Vec<String> = args[1..]
-        .iter()
-        .filter_map(|a| a.strip_prefix('+'))
-        .map(str::to_ascii_lowercase)
-        .collect();
-    let remove: Vec<String> = args[1..]
-        .iter()
-        .filter_map(|a| a.strip_prefix('-'))
-        .map(str::to_ascii_lowercase)
-        .collect();
-    let rep = setup(&install, &remove);
-    let _ = std::fs::write(out, serde_json::to_string(&rep).unwrap_or_default());
+    if (!pack && !download && install.is_empty() && remove.is_empty()) || install.iter().any(|id| remove.contains(id)) {
+        return Err("Empty or conflicting device setup request".into());
+    }
+    if download {
+        install_verified()?;
+    }
+    Ok(setup(&install, &remove, pack))
+}
+
+/// Elevated entry point. Reserve a new report before making changes.
+pub fn elevated_main(args: &[String]) {
+    let Some(out) = args.first() else { return };
+    if !report_path_ok(Path::new(out)) {
+        return;
+    }
+    let Ok(file) = std::fs::File::create_new(out) else { return };
+    let rep = run_setup(&args[1..]).unwrap_or_else(|e| Report {
+        error: Some(e),
+        ..Default::default()
+    });
+    let _ = serde_json::to_writer(file, &rep);
+}
+
+const INSTALL_ARG: &str = "!install";
+
+/// Asks the elevated setup to install "Equinox" for Sound settings.
+const PACK_ARG: &str = "!pack";
+
+#[derive(Debug)]
+pub enum SetupError {
+    Cancelled,
+    Failed(String),
+}
+
+impl std::fmt::Display for SetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Device setup cancelled. No changes were made."),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SetupError {}
+
+impl From<String> for SetupError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
 }
 
 /// Run [`setup`] in an elevated copy of the app (one UAC prompt) and wait for it.
-pub fn run_elevated(install: &[String], uninstall: &[String], installer: Option<&Path>) -> Result<Report, String> {
+pub fn run_elevated(install: &[String], uninstall: &[String], installer: Option<&Path>) -> Result<Report, SetupError> {
+    run_elevated_with(install, uninstall, installer, false)
+}
+
+/// Add (or repair) "Equinox" in Sound settings' Audio enhancements, setting
+/// up these microphones on the way and selecting it on them.
+pub fn run_elevated_pack(mics: &[String]) -> Result<Report, SetupError> {
+    run_elevated_with(mics, &[], None, true)
+}
+
+fn run_elevated_with(install: &[String], uninstall: &[String], installer: Option<&Path>, pack: bool) -> Result<Report, SetupError> {
     use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::WaitForSingleObject;
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -896,16 +1026,24 @@ pub fn run_elevated(install: &[String], uninstall: &[String], installer: Option<
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let out = std::env::temp_dir().join(format!("equinox-apo-{}-{stamp}.json", std::process::id()));
-    let _ = std::fs::remove_file(&out);
+    if !install.iter().chain(uninstall).all(|s| endpoint_id(s)) {
+        return Err(SetupError::Failed("Invalid audio endpoint ID".into()));
+    }
     let mut params = format!("--apo-setup \"{}\"", out.display());
     if let Some(p) = installer {
-        params += &format!(" \"@{}\"", p.display());
+        if p != installer_path() {
+            return Err(SetupError::Failed("Unexpected installer path".into()));
+        }
+        params += &format!(" {INSTALL_ARG}");
     }
     for g in install {
         params += &format!(" +{g}");
     }
     for g in uninstall {
         params += &format!(" -{g}");
+    }
+    if pack {
+        params += &format!(" {PACK_ARG}");
     }
     let exe = HSTRING::from(crate::paths::app_exe().as_os_str());
     let params = HSTRING::from(params);
@@ -921,25 +1059,54 @@ pub fn run_elevated(install: &[String], uninstall: &[String], installer: Option<
     unsafe {
         if let Err(e) = ShellExecuteExW(&mut info) {
             return Err(if e.code() == ERROR_CANCELLED.to_hresult() {
-                "cancelled".into()
+                SetupError::Cancelled
             } else {
-                format!("couldn't start setup: {e}")
+                SetupError::Failed(format!("couldn't start setup: {e}"))
             });
         }
         let r = WaitForSingleObject(info.hProcess, 600_000);
         let _ = CloseHandle(info.hProcess);
         if r == WAIT_TIMEOUT {
-            return Err("setup timed out".into());
+            return Err(SetupError::Failed("setup timed out".into()));
         }
     }
     let text = std::fs::read_to_string(&out).map_err(|_| "setup didn't report back".to_string())?;
     let _ = std::fs::remove_file(&out);
-    serde_json::from_str(&text).map_err(|e| e.to_string())
+    serde_json::from_str(&text).map_err(|e| SetupError::Failed(e.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_checks_requests_before_work() {
+        assert!(endpoint_id("{01234567-89ab-cdef-0123-456789abcdef}"));
+        assert!(!endpoint_id("default"));
+        assert!(run_setup(&["@other.exe".into()]).is_err());
+        assert!(run_setup(&["+bad".into()]).is_err());
+        assert!(verified_installer(&b"not an installer"[..]).is_err());
+        assert!(report_path_ok(&std::env::temp_dir().join("equinox-apo-123-123.json")));
+        assert!(!report_path_ok(&std::env::temp_dir().join("other.json")));
+    }
+
+    #[test]
+    fn config_takeover_requires_requested_success() {
+        let mut rep = Report::default();
+        rep.devices.push(DeviceResult {
+            guid: "a".into(),
+            installed: true,
+            ..Default::default()
+        });
+        assert!(!rep.installed_any(&[]));
+        assert!(!rep.installed_any(&["b".into()]));
+        assert!(rep.installed_any(&["a".into()]));
+        rep.devices[0].verified = Some(false);
+        assert!(!rep.installed_any(&["a".into()]));
+        rep.devices[0].verified = Some(true);
+        rep.error = Some("failed".into());
+        assert!(!rep.installed_any(&["a".into()]));
+    }
 
     fn dev(o: [&str; 5]) -> Dev {
         Dev {

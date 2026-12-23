@@ -16,6 +16,11 @@ const BACKUP: &str = "config.before-equinox.txt";
 #[cfg(windows)]
 const INCLUDE: &str = "Include: equinox.txt";
 
+/// `EQUINOX_APO_CONFIG` is set: write a plain config file there and leave the real audio setup alone.
+pub fn redirected() -> bool {
+    std::env::var_os("EQUINOX_APO_CONFIG").is_some()
+}
+
 #[derive(Clone, Debug)]
 pub struct Apo {
     pub install: PathBuf,
@@ -97,8 +102,9 @@ impl Apo {
 
     pub fn our_file(&self) -> PathBuf {
         #[cfg(not(windows))]
-        return crate::easyeffects::file(&self.config, &crate::easyeffects::current_name());
-        #[cfg(windows)]
+        if !redirected() {
+            return crate::easyeffects::file(&self.config, &crate::easyeffects::current_name());
+        }
         self.config.join(OUR_FILE)
     }
 
@@ -183,7 +189,7 @@ impl Apo {
         if !self.our_file().exists() {
             std::fs::write(self.our_file(), "")?;
         }
-        match crate::easyeffects::flavor() {
+        match crate::easyeffects::flavor().filter(|_| !redirected()) {
             Some(f) => crate::easyeffects::load(f, &crate::easyeffects::current_name()),
             None => Ok(()),
         }
@@ -205,13 +211,49 @@ fn write_if_changed(path: &Path, text: &str) -> std::io::Result<bool> {
     if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
         return Ok(false);
     }
-    std::fs::write(path, text)?;
+    // APO watches this file while we edit. Keep the last complete EQ if
+    // writing the replacement or renaming it over the live file fails.
+    crate::model::write_atomic(path, text.as_bytes())?;
     Ok(true)
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_replacement_preserves_the_last_complete_eq() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = std::env::temp_dir().join(format!(
+            "equinox-apo-replace-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(OUR_FILE);
+        let original = "Preamp: -3 dB\n";
+        let next = "Preamp: -8 dB\n";
+        assert!(write_if_changed(&path, original).unwrap());
+
+        // Allow direct writes but deny deletion/rename, like a Windows reader
+        // without FILE_SHARE_DELETE. An in-place fallback would lose the EQ.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&path)
+            .unwrap();
+        assert!(!write_if_changed(&path, original).unwrap());
+        assert!(write_if_changed(&path, next).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        drop(reader);
+        assert!(write_if_changed(&path, next).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), next);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn take_control_and_release_round_trip() {

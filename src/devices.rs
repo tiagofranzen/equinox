@@ -2,6 +2,7 @@
 //! and it includes unplugged endpoints so per-device settings survive replugs).
 //! Outputs and microphones are the same kind of entry in two registry branches.
 
+use crate::model::{Mode, State, Target};
 #[cfg(windows)]
 use winreg::RegKey;
 #[cfg(windows)]
@@ -65,7 +66,7 @@ impl Form {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioDevice {
     /// Endpoint GUID, lowercase with braces.
     pub id: String,
@@ -112,6 +113,92 @@ impl AudioDevice {
             self.name.clone()
         }
     }
+}
+
+/// Use the default render endpoint, never the first device or a microphone.
+pub fn current_output(devices: &[AudioDevice]) -> Option<&AudioDevice> {
+    devices.iter().find(|d| d.default && d.active && !d.capture)
+}
+
+pub fn current_input(devices: &[AudioDevice]) -> Option<&AudioDevice> {
+    devices.iter().find(|d| d.default && d.active && d.capture)
+}
+
+pub fn output_target(mode: Mode, devices: &[AudioDevice]) -> Target {
+    match (mode, current_output(devices)) {
+        (Mode::PerDevice | Mode::Auto, Some(d)) => Target::Device(d.id.clone()),
+        _ => Target::Global,
+    }
+}
+
+/// A manual per-device selection is stronger evidence than a model name.
+/// Match a complete, distinctive model suffix, e.g. ATH-M50xSTS-WL, never
+/// a generic "Speakers", a partial number, or two competing setups.
+pub fn suggested_setup(st: &State, d: &AudioDevice) -> Option<u64> {
+    let manual = if d.capture {
+        st.mic(&d.id)
+    } else {
+        st.device(&d.id).filter(|dev| !dev.follow_global)
+    };
+    if let Some(id) = manual.and_then(|dev| dev.active_setup)
+        && st.setup(id).is_some_and(|s| s.mic == d.capture)
+    {
+        return Some(id);
+    }
+    if d.capture && manual.is_some_and(|m| m.chain != crate::model::Chain::FLAT) {
+        return None;
+    }
+    let normalize = |s: &str| {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let names = [normalize(&d.interface), normalize(&d.name)];
+    let mut candidates = st.setups.iter().filter(|s| s.mic == d.capture).filter(|s| {
+        let setup = normalize(&s.name);
+        names.iter().any(|name| {
+            let distinctive = name.chars().filter(|c| c.is_alphanumeric()).count() >= 5
+                && name.chars().any(|c| c.is_ascii_digit())
+                && name.chars().any(|c| c.is_alphabetic());
+            distinctive && (setup == *name || setup.strip_suffix(name.as_str()).is_some_and(|prefix| prefix.ends_with(' ')))
+        })
+    });
+    let first = candidates.next()?;
+    candidates.next().is_none().then_some(first.id)
+}
+
+/// Learn a link once. Subsequent switches only select a target, without
+/// reapplying snapshots or changing the user's manual modes.
+pub fn link_new_outputs(st: &mut State, devices: &[AudioDevice]) -> bool {
+    if st.mode != Mode::Auto {
+        return false;
+    }
+    let mut changed = false;
+    for d in devices.iter().filter(|d| !d.capture) {
+        if st.auto_output(&d.id).is_none()
+            && let Some(sid) = suggested_setup(st, d)
+        {
+            changed |= st.assign_output(&d.id, &d.label(), Some(sid));
+        }
+    }
+    changed
+}
+
+pub fn link_new_inputs(st: &mut State, devices: &[AudioDevice]) -> bool {
+    if !st.input_auto {
+        return false;
+    }
+    let mut changed = false;
+    for d in devices.iter().filter(|d| d.capture && d.active) {
+        if st.auto_input(&d.id).is_none()
+            && let Some(sid) = suggested_setup(st, d)
+        {
+            changed |= st.assign(&Target::Mic(d.id.clone()), &d.label(), Some(sid));
+        }
+    }
+    changed
 }
 
 /// Active and unplugged outputs (disabled and removed ones are skipped),

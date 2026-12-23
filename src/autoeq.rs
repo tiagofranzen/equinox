@@ -52,7 +52,7 @@ fn source_rank(source: &str) -> i32 {
     }
 }
 
-pub(crate) fn normalize(s: &str) -> String {
+pub fn normalize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = true;
     for c in s.chars().flat_map(char::to_lowercase) {
@@ -131,15 +131,21 @@ pub fn index_age() -> Option<Duration> {
 /// Fuzzy search: every query word must match (spaces and dashes optional,
 /// so "hd600" finds "HD 600"); ranks exact and prefix hits and better sources first.
 pub fn search<'a>(entries: &'a [Entry], query: &str, limit: usize) -> Vec<&'a Entry> {
+    search_indices(entries, query, limit).into_iter().map(|i| &entries[i]).collect()
+}
+
+/// Rows in this index, so the GUI can reuse results without cloning entries.
+pub fn search_indices(entries: &[Entry], query: &str, limit: usize) -> Vec<usize> {
     let q = normalize(query);
     if q.is_empty() {
         return Vec::new();
     }
     let words: Vec<&str> = q.split(' ').collect();
     let qcompact = q.replace(' ', "");
-    let mut scored: Vec<(i32, &Entry)> = entries
+    let mut scored: Vec<(i32, usize)> = entries
         .iter()
-        .filter_map(|e| {
+        .enumerate()
+        .filter_map(|(i, e)| {
             let mut score = 0;
             for w in &words {
                 if e.norm.split(' ').any(|t| t == *w) {
@@ -162,10 +168,10 @@ pub fn search<'a>(entries: &'a [Entry], query: &str, limit: usize) -> Vec<&'a En
             }
             score -= (e.compact.len() as i32 - qcompact.len() as i32).max(0) / 3;
             score += source_rank(&e.source) * 3;
-            Some((score, e))
+            Some((score, i))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.cmp(&b.1.name)));
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(entries[a.1].name.cmp(&entries[b.1].name)));
     scored.into_iter().take(limit).map(|(_, e)| e).collect()
 }
 
