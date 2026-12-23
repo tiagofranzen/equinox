@@ -75,12 +75,12 @@ fn rigol_settings_show_the_saved_output_without_changing_it() {
     app.st.settings.scope.enabled = true;
     app.agent = true;
     let before = app.st.clone();
-    let labels = render(&ctx, &mut app, 1240.0, 1260.0);
+    let labels = render(&ctx, &mut app, 1240.0, 1500.0);
     assert!(labels.contains_key("Send to Rigol"));
     assert!(labels.contains_key("Windows playback"));
     assert!(labels.contains_key("192.168.10.3"));
     assert_eq!(before, app.st);
-    let draw = |app: &mut App, events| render_sidebar(&ctx, app, 1240.0, 1260.0, 210.0, events);
+    let draw = |app: &mut App, events| render_sidebar(&ctx, app, 1240.0, 1500.0, 210.0, events);
     let input = draw(&mut app, click_at(labels["Input"].center()));
     assert!(input.contains_key("Windows default microphone"));
     assert_eq!(app.st.settings.scope.source, equinox::scope::Source::Input);
@@ -137,7 +137,7 @@ fn rigol_pause_warning_overrides_the_old_enabled_setting() {
     app.st.settings.scope.address = Some("192.168.10.3".parse().unwrap());
     app.st.settings.scope.enabled = true;
     app.scope_paused = true;
-    let labels = render(&ctx, &mut app, 1240.0, 1260.0);
+    let labels = render(&ctx, &mut app, 1240.0, 1500.0);
     assert!(labels.keys().any(|label| label.starts_with("Rigol paused")));
     assert!(!labels.contains_key("Start tray agent"));
 }

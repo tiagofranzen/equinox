@@ -232,6 +232,10 @@ impl App {
                 self.accent_picker(ui);
             });
 
+            if cfg!(windows) {
+                section(ui, "Rigol Audio", |ui| self.rigol_audio(ui));
+            }
+
             section(ui, "Profiles", |ui| {
                 ui.label(RichText::new("Deleted one of the starter profiles (Bass Boost, Warm, Bright...)? Bring it back with its original settings. Ones you still have under their original name are left alone.").size(11.5).color(DIM));
                 ui.add_space(6.0);
@@ -270,10 +274,6 @@ impl App {
                     });
                 }
             });
-
-            if cfg!(windows) {
-                section(ui, "Rigol Audio", |ui| self.rigol_audio(ui));
-            }
 
             #[cfg(windows)]
             section(ui, "Equalizer APO", |ui| match self.apo.clone() {
