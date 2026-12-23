@@ -215,7 +215,9 @@ pub fn status() -> Status {
 
 /// Registry path (under HKLM) of the installed pack's registration.
 fn registration() -> Option<String> {
-    let class = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(APO_CLASS, KEY_READ).ok()?;
+    let class = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(APO_CLASS, KEY_READ)
+        .ok()?;
     class.enum_keys().flatten().find_map(|sub| {
         let k = class.open_subkey_with_flags(&sub, KEY_READ).ok()?;
         let id: String = k.get_value("MatchingDeviceId").ok()?;

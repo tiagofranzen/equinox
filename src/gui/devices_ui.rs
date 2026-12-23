@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, channel};
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Ui, pos2, vec2};
-use equinox::apo_setup::{self, Report};
+use equinox::apo_setup::{self, Report, SetupError};
 use equinox::sys;
 
 use super::App;
@@ -18,9 +18,10 @@ pub struct Picker {
     /// Devices the user wants EQ on.
     pub want: HashSet<String>,
     pub show_unplugged: bool,
-    pub job: Option<Receiver<Result<Report, String>>>,
+    pub job: Option<Receiver<Result<Report, SetupError>>>,
     /// Device labels being changed, for the progress view.
     pub busy: Vec<String>,
+    requested: Vec<String>,
     pub result: Option<Result<Report, String>>,
 }
 
@@ -37,6 +38,7 @@ impl App {
         if self.picker.job.is_some() || (install.is_empty() && uninstall.is_empty()) {
             return;
         }
+        self.picker.requested = install.clone();
         self.picker.busy = install
             .iter()
             .chain(&uninstall)
@@ -65,6 +67,7 @@ impl App {
             mics.extend(self.mics.iter().filter(|d| d.active && d.default).take(1));
         }
         let ids: Vec<String> = mics.iter().map(|d| d.id.clone()).collect();
+        self.picker.requested = ids.clone();
         self.picker.busy = std::iter::once("\"Equinox\" in Sound settings".to_string())
             .chain(mics.iter().map(|d| d.label()))
             .collect();
@@ -90,6 +93,7 @@ impl App {
             .iter()
             .find(|d| d.default && d.active)
             .map(|d| (d.id.clone(), d.label()));
+        self.picker.requested = dev.iter().map(|d| d.0.clone()).collect();
         self.picker.busy = std::iter::once("Equalizer APO (downloading, then installing)".to_string())
             .chain(dev.iter().map(|d| d.1.clone()))
             .collect();
@@ -98,7 +102,7 @@ impl App {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = apo_setup::download_equalizer_apo().and_then(|p| {
+            let r = apo_setup::download_equalizer_apo().map_err(SetupError::Failed).and_then(|p| {
                 let install: Vec<String> = dev.into_iter().map(|d| d.0).collect();
                 apo_setup::run_elevated(&install, &[], Some(&p))
             });
@@ -110,25 +114,32 @@ impl App {
 
     pub fn poll_picker(&mut self) {
         let Some(rx) = &self.picker.job else { return };
-        let Ok(r) = rx.try_recv() else { return };
+        let r = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err(SetupError::Failed(
+                "The setup worker stopped unexpectedly. Check device status and retry.".into(),
+            )),
+        };
         self.picker.job = None;
+        self.picker.busy.clear();
+        let requested = std::mem::take(&mut self.picker.requested);
+        if matches!(&r, Err(SetupError::Cancelled)) {
+            self.picker.open = false;
+            self.notify("Nothing changed (the admin prompt was cancelled)", false);
+            return;
+        }
         self.devices = equinox::devices::list();
         self.mics = equinox::devices::list_capture();
         self.refresh_apo();
         if let Ok(rep) = &r {
-            let ok = rep.devices.iter().any(|d| d.installed);
-            // Installing for equinox implies Equalizer APO should load equinox.
-            if ok && !self.hooked {
+            if rep.installed_any(&requested) && !self.hooked {
                 self.hook_apo();
+            } else if self.hooked && rep.error.is_none() {
+                self.push();
             }
-            self.push();
         }
-        if matches!(&r, Err(e) if e == "cancelled") {
-            self.picker.busy.clear();
-            self.notify("Nothing changed (the admin prompt was cancelled)", false);
-            return;
-        }
-        self.picker.result = Some(r);
+        self.picker.result = Some(r.map_err(|e| e.to_string()));
     }
 
     pub fn picker_modal(&mut self, ctx: &egui::Context) {

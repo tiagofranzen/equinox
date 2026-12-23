@@ -55,7 +55,7 @@ impl App {
                 ui.label(RichText::new("Extra headroom").color(TEXT));
                 ui.label(RichText::new("Added on top of the auto preamp, for players or effects that push near 0 dBFS.").size(11.5).color(DIM));
                 let mut h = self.st.settings.headroom;
-                if hslider(ui, &mut h, 0.0..=6.0, self.accent, Some(0.0), false, |v| format!("{v:.1} dB")).changed() {
+                if hslider(ui, &mut h, 0.0..=6.0, self.accent, Some(0.0), "Extra headroom", |v| format!("{v:.1} dB")).changed() {
                     self.st.settings.headroom = (h * 10.0).round() / 10.0;
                 }
             });

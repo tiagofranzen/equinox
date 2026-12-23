@@ -2,18 +2,22 @@
 //! it to Equalizer APO as you drag, and picks up changes made by `eqx` or the
 //! tray agent.
 
+mod auto;
 mod automation;
 mod devices_ui;
 mod eq;
 mod graph;
 mod settings;
 mod setups;
+#[cfg(test)]
+mod tests;
 pub mod theme;
 
+use equinox::store::Store;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, pos2, vec2};
 use equinox::analyzer::{Analyzer, Source};
@@ -48,7 +52,10 @@ pub struct AutoEqUi {
     pub index_rx: Option<Receiver<Result<Vec<Entry>, String>>>,
     /// Asking the server whether the index changed.
     pub checking: bool,
-    pub fetch_rx: Option<Receiver<(Target, Result<Correction, String>)>>,
+    pending: Option<PendingCorrection>,
+    // Keep an unapplied download only while its original setup is inactive.
+    offer: Option<(u64, Correction)>,
+    search: Option<(String, Vec<usize>)>,
     pub fetching: Option<String>,
     pub error: Option<String>,
     pub focus: bool,
@@ -56,7 +63,41 @@ pub struct AutoEqUi {
     pub suggestions: HashMap<String, Entry>,
 }
 
-/// Where the self-update is.
+struct PendingCorrection {
+    target: Target,
+    owner: Target,
+    setup: Option<u64>,
+    previous: Option<Correction>,
+    rx: Receiver<Result<Correction, String>>,
+}
+
+impl PendingCorrection {
+    fn new(st: &State, target: Target, rx: Receiver<Result<Correction, String>>) -> Self {
+        Self {
+            owner: st.owner(&target),
+            setup: st.active_setup_for(&target),
+            previous: st.chain(&target).correction.clone(),
+            target,
+            rx,
+        }
+    }
+
+    fn current(&self, st: &State) -> bool {
+        self.owner == st.owner(&self.target)
+            && self.setup == st.active_setup_for(&self.target)
+            && self.previous == st.chain(&self.target).correction
+    }
+}
+
+impl AutoEqUi {
+    fn close(&mut self) {
+        self.open = false;
+        self.pending = None;
+        self.fetching = None;
+    }
+}
+
+/// Status of the upstream release check.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum UpdateState {
     #[default]
@@ -105,7 +146,18 @@ pub struct App {
     last_change: Instant,
     last_apply: Instant,
     save_due: Option<Instant>,
-    file_mtime: Option<SystemTime>,
+    store: Store,
+    preview: Option<std::fs::File>,
+    save_error: Option<String>,
+    apply_error: Option<String>,
+    load_error: Option<String>,
+    config_stamp: engine::ConfigStamp,
+    effective: State,
+    show_saved: bool,
+    live_curve_cache: Option<Arc<graph::Curves>>,
+    sidebar_open: bool,
+    assignments_open: bool,
+    show_notices: bool,
     last_poll: Instant,
     last_devices: Instant,
     pub devices: Vec<AudioDevice>,
@@ -218,20 +270,18 @@ pub fn run(page: Option<&str>, after_update: bool) {
 }
 
 impl App {
-    fn new(ctx: &egui::Context) -> App {
-        let st = State::load();
-        let first_run = !st.settings.setup_done;
+    fn from_store(ctx: &egui::Context, store: Store, devices: Vec<AudioDevice>) -> App {
+        let st = store.saved().clone();
         let accent = Color32::from_rgb(st.settings.accent[0], st.settings.accent[1], st.settings.accent[2]);
         theme::install(ctx);
         theme::style(ctx, accent);
-        let devices = devices::list();
-        let target = initial_target(&st, &devices);
-        let mut app = App {
-            mics: devices::list_capture(),
+        let target = devices::output_target(st.mode, &devices);
+        App {
+            mics: vec![],
             mic_sel: None,
             out_target: target.clone(),
             mlib: MicLibUi {
-                lib: Arc::new(miclib::cached()),
+                lib: Arc::new(miclib::bundled()),
                 ..Default::default()
             },
             monitor: None,
@@ -252,16 +302,27 @@ impl App {
             last_change: Instant::now(),
             last_apply: Instant::now(),
             save_due: None,
-            file_mtime: mtime(),
+            store,
+            preview: None,
+            save_error: None,
+            apply_error: None,
+            load_error: None,
+            config_stamp: None,
+            effective: st.clone(),
+            show_saved: false,
+            live_curve_cache: None,
+            sidebar_open: true,
+            assignments_open: false,
+            show_notices: false,
             last_poll: Instant::now(),
             last_devices: Instant::now(),
-            rule_ctx: engine::Context::capture(&st, &devices),
+            rule_ctx: engine::Context::default(),
             active_rules: Vec::new(),
             devices,
             apo: None,
             hooked: false,
             foreign: Vec::new(),
-            pack: equinox::effectpack::status(),
+            pack: equinox::effectpack::Status::Missing,
             pack_snoozed: false,
             target,
             page: Page::Eq,
@@ -275,8 +336,8 @@ impl App {
             spec_time: Instant::now(),
             freqs: equinox::dsp::log_freqs(360, equinox::dsp::F_MIN, equinox::dsp::F_MAX),
             setup_rename: None,
-            autostart: sys::autostart_enabled(),
-            agent: sys::agent_running(),
+            autostart: false,
+            agent: false,
             accent,
             confirm_reset: false,
             procs: Vec::new(),
@@ -285,14 +346,31 @@ impl App {
             graph_adjust: 0.0,
             picker: Default::default(),
             st,
-        };
+        }
+    }
+
+    fn new(ctx: &egui::Context) -> App {
+        let mut store = Store::default();
+        let error = store.reload().err();
+        let mut app = App::from_store(ctx, store, devices::list());
+        if let Some(error) = error {
+            app.load_error = Some(error.to_string());
+            return app;
+        }
+        let first_run = !app.st.settings.setup_done;
+        app.rule_ctx = engine::Context::capture(&app.st, &app.devices);
+        app.autostart = sys::autostart_enabled();
+        app.agent = sys::agent_running();
+        app.mics = devices::list_capture();
+        app.mlib.lib = Arc::new(miclib::cached());
         app.refresh_apo();
+        devices::link_new_outputs(&mut app.st, &app.devices);
         app.push();
         // Both libraries are re-checked on every start.
         app.load_index(ctx);
         app.load_miclib(ctx);
         app.compute_suggestions();
-        if first_run {
+        if first_run && std::env::var_os("EQUINOX_HOME").is_none() {
             // Starting with Windows is the default; Settings turns it off.
             match sys::set_autostart(true) {
                 Ok(()) => {
@@ -304,8 +382,7 @@ impl App {
             app.st.settings.setup_done = true;
             app.applied = app.st.clone();
             app.committed = app.st.clone();
-            let _ = app.st.save();
-            app.file_mtime = mtime();
+            app.save_changes();
         } else if app.autostart && std::env::var_os("EQUINOX_HOME").is_none() {
             // A newer build than the installed copy: update it, so the tray
             // agent that starts with Windows writes the same config as this app.
@@ -422,15 +499,62 @@ impl App {
 
     /// Render and write the Equalizer APO config now.
     pub fn push(&mut self) {
-        let rep = engine::apply(&self.st, &self.devices, &self.rule_ctx);
-        self.active_rules = rep.active_rules;
-        if let Some(e) = rep.error
-            && self.apo.is_some()
+        (self.effective, self.active_rules) = engine::effective(&self.st, &self.rule_ctx);
+        self.apply_error = match self
+            .store
+            .publish(|| engine::apply_effective(&self.effective, &self.devices, self.active_rules.clone()))
         {
-            self.notify(e, true);
+            Ok(rep) if rep.apo.is_some() => rep.error,
+            Ok(_) => None, // installation banner handles a missing APO
+            Err(e) => Some(e.to_string()),
+        };
+        self.config_stamp = engine::config_stamp();
+        if self.save_due.is_none() && self.save_error.is_none() && &self.st != self.store.saved() {
+            self.save_due = Some(Instant::now() + Duration::from_millis(400));
         }
         self.applied = self.st.clone();
         self.last_apply = Instant::now();
+    }
+
+    fn live(&self) -> &State {
+        if self.active_rules.is_empty() { &self.st } else { &self.effective }
+    }
+
+    fn accept_external(&mut self, ctx: &egui::Context) {
+        self.st = self.store.saved().clone();
+        self.committed = self.st.clone();
+        self.undo.clear();
+        self.redo.clear();
+        self.sel_band = None;
+        self.drag_band = None;
+        self.setup_rename = None;
+        self.save_due = None;
+        self.save_error = None;
+        self.preview = None;
+        self.set_accent(ctx, self.st.settings.accent);
+        self.rule_ctx = engine::Context::capture(&self.st, &self.devices);
+        self.push();
+    }
+
+    fn save_changes(&mut self) {
+        self.save_due = None;
+        match self.store.save(&mut self.st) {
+            Ok(merged) => {
+                self.save_error = None;
+                if merged {
+                    self.undo.clear();
+                    self.redo.clear();
+                    self.committed = self.st.clone();
+                    self.sel_band = None;
+                    self.rule_ctx = engine::Context::capture(&self.st, &self.devices);
+                }
+                if merged || self.st != self.applied || self.apply_error.is_some() {
+                    self.push();
+                }
+            }
+            Err(e) => self.save_error = Some(e.to_string()),
+        }
+        self.preview = None;
     }
 
     pub fn notify(&mut self, msg: impl Into<String>, err: bool) {
@@ -491,13 +615,14 @@ impl App {
     pub fn fetch_correction(&mut self, ctx: &egui::Context, entry: Entry, target: Target) {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
+        self.aeq.offer = None;
         self.aeq.fetching = Some(entry.name.clone());
         self.aeq.error = None;
         std::thread::spawn(move || {
-            let _ = tx.send((target, autoeq::fetch(&entry).map_err(|e| format!("{e:#}"))));
+            let _ = tx.send(autoeq::fetch(&entry).map_err(|e| format!("{e:#}")));
             ctx.request_repaint();
         });
-        self.aeq.fetch_rx = Some(rx);
+        self.aeq.pending = Some(PendingCorrection::new(&self.st, target, rx));
     }
 
     fn compute_suggestions(&mut self) {
@@ -521,6 +646,7 @@ impl App {
             match rx.try_recv() {
                 Ok(Ok(v)) => {
                     self.aeq.index = Some(Arc::new(v));
+                    self.aeq.search = None;
                     self.aeq.error = None;
                     self.compute_suggestions();
                 }
@@ -567,17 +693,31 @@ impl App {
                 self.compute_suggestions();
             }
         }
-        if let Some(rx) = &self.aeq.fetch_rx
-            && let Ok((target, r)) = rx.try_recv()
-        {
-            self.aeq.fetch_rx = None;
+        if let Some(job) = &self.aeq.pending {
+            let r = match job.rx.try_recv() {
+                Ok(r) => r,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err("Download interrupted. Try again.".to_string()),
+            };
+            let current = job.current(&self.st) && !self.store.changed();
+            let target = job.target.clone();
+            let original = job.setup;
+            self.aeq.pending = None;
             self.aeq.fetching = None;
             match r {
+                Ok(c) if !current => {
+                    self.aeq.close();
+                    if let Some(id) = original
+                        && self.st.setup(id).is_some()
+                    {
+                        self.aeq.offer = Some((id, c));
+                    }
+                    self.notify("Setup changed. The downloaded correction wasn't applied.", false);
+                }
                 Ok(c) => {
                     let name = c.name.clone();
                     self.st.chain_mut(&target).correction = Some(c);
-                    self.set_bypass(&target, false);
-                    self.aeq.open = false;
+                    self.aeq.close();
                     self.notify(format!("{name} correction applied"), false);
                 }
                 Err(e) => {
@@ -593,28 +733,31 @@ impl App {
         let now = Instant::now();
         let pointer_down = ctx.input(|i| i.pointer.any_down());
 
-        // Presets are never edited in place; setups save themselves.
-        self.st.fork_edited_preset(&self.target, &self.applied);
-        self.st.sync_setups();
-
         if self.st != self.applied {
+            if self.st.mode == Mode::Auto {
+                for link in self.st.auto_outputs.iter_mut().filter(|l| l.name.is_empty()) {
+                    if let Some(device) = self.devices.iter().find(|d| d.id == link.id) {
+                        link.name = device.label();
+                    }
+                }
+            }
+            self.st.sync_setups();
             self.last_change = now;
             self.save_due = Some(now + Duration::from_millis(400));
+            if self.preview.is_none() {
+                self.preview = self.store.preview_lock().ok();
+            }
             if now.duration_since(self.last_apply) >= Duration::from_millis(45) {
+                if self.st.rules != self.applied.rules {
+                    self.rule_ctx = engine::Context::capture(&self.st, &self.devices);
+                }
                 self.push();
             } else {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
-        if let Some(due) = self.save_due
-            && now >= due
-            && !pointer_down
-        {
-            self.save_due = None;
-            if let Err(e) = self.st.save() {
-                self.notify(format!("couldn't save settings: {e}"), true);
-            }
-            self.file_mtime = mtime();
+        if self.save_due.is_some_and(|due| now >= due) && !pointer_down {
+            self.save_changes();
         }
         // One undo step per settled edit (a whole drag is one step).
         if self.st != self.committed && !pointer_down && now.duration_since(self.last_change) > Duration::from_millis(350) {
@@ -628,35 +771,33 @@ impl App {
         // Changes from eqx / the tray agent.
         if now.duration_since(self.last_poll) > Duration::from_millis(500) {
             self.last_poll = now;
-            let m = mtime();
-            if m != self.file_mtime && self.save_due.is_none() && !pointer_down {
-                self.file_mtime = m;
-                let fresh = State::load();
-                if fresh != self.st {
-                    self.st = fresh;
-                    self.committed = self.st.clone();
-                    self.applied = self.st.clone();
-                    self.sel_band = None;
-                    let accent = self.st.settings.accent;
-                    self.set_accent(ctx, accent);
+            if self.store.changed()
+                && self.save_due.is_none()
+                && self.save_error.is_none()
+                && !pointer_down
+                && &self.st == self.store.saved()
+            {
+                match self.store.reload() {
+                    Ok(()) => self.accept_external(ctx),
+                    Err(e) => self.save_error = Some(e.to_string()),
                 }
             }
         }
 
-        // Devices, rule context and agent status every 2 s.
-        if now.duration_since(self.last_devices) > Duration::from_secs(2) {
+        // Refresh Auto every second. Finish a drag on its original output.
+        let interval = if self.st.mode == Mode::Auto {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(2)
+        };
+        if now.duration_since(self.last_devices) >= interval && !(pointer_down && self.st.mode == Mode::Auto) {
             self.last_devices = now;
-            let differs = |a: &[AudioDevice], b: &[AudioDevice]| {
-                a.len() != b.len()
-                    || a.iter()
-                        .zip(b)
-                        .any(|(a, b)| a.id != b.id || a.active != b.active || a.default != b.default || a.apo != b.apo)
-            };
             let (fresh, fresh_mics) = (devices::list(), devices::list_capture());
-            let changed = differs(&fresh, &self.devices) || differs(&fresh_mics, &self.mics);
+            let changed = fresh != self.devices || fresh_mics != self.mics;
             self.devices = fresh;
             self.mics = fresh_mics;
             if changed {
+                devices::link_new_outputs(&mut self.st, &self.devices);
                 self.compute_suggestions();
             }
             self.repair_microphones(ctx);
@@ -671,8 +812,13 @@ impl App {
             self.rule_ctx = engine::Context::capture(&self.st, &self.devices);
             self.refresh_apo();
             self.agent = sys::agent_running();
-            // Writes only if the rendered text differs (rules, plugged devices).
-            self.push();
+            if changed
+                || self.apply_error.is_some()
+                || engine::config_stamp() != self.config_stamp
+                || engine::active_rules(&self.st, &self.rule_ctx) != self.active_rules
+            {
+                self.push();
+            }
         }
 
         if let Some((_, t, _)) = &self.toast
@@ -794,15 +940,6 @@ impl App {
         }
     }
 
-    /// Outputs and microphones bypass separately.
-    pub fn set_bypass(&mut self, target: &Target, on: bool) {
-        if target.is_mic() {
-            self.st.mic_bypass = on;
-        } else {
-            self.st.bypass = on;
-        }
-    }
-
     /// Point the editor at what the current page is about: the Microphone
     /// page edits the selected microphone, every other page an output.
     fn sync_target(&mut self) {
@@ -810,9 +947,13 @@ impl App {
             if self.target.is_mic() {
                 self.target = self.out_target.clone();
                 self.sel_band = None;
-            } else {
-                self.out_target = self.target.clone();
             }
+            if self.st.mode == Mode::Auto {
+                self.follow_windows();
+            } else if self.st.mode == Mode::Global {
+                self.target = Target::Global;
+            }
+            self.out_target = self.target.clone();
             return;
         }
         let known = self
@@ -863,7 +1004,13 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
                 graph::mini_mark(ui.painter(), r, self.accent);
                 ui.label(RichText::new("equinox").size(17.0).family(semibold()).color(WHITE));
-                ui.add_space(22.0);
+                ui.add_space(12.0);
+                if matches!(self.page, Page::Eq | Page::Mic) {
+                    let label = if self.sidebar_open { "‹ Setups" } else { "› Setups" };
+                    if flat(ui, RichText::new(label).color(if self.sidebar_open { self.accent } else { DIM })).clicked() {
+                        self.sidebar_open = !self.sidebar_open;
+                    }
+                }
                 for (p, label) in [
                     (Page::Eq, "Output EQ"),
                     (Page::Mic, "Input EQ"),
@@ -919,8 +1066,11 @@ impl App {
     /// On the Microphone page it switches the microphone EQ instead.
     fn power_button(&mut self, ui: &mut egui::Ui) {
         let mic = self.page == Page::Mic;
-        let on = !(if mic { self.st.mic_bypass } else { self.st.bypass });
+        let on = !(if mic { self.live().mic_bypass } else { self.live().bypass });
+        let forced = !mic && self.bypass_rule().is_some();
         let text = match (mic, on) {
+            (_, false) if forced => "RULE · BYPASSED",
+            (_, true) if forced => "RULE · EQ ON",
             (false, true) => "OUTPUT EQ ON",
             (true, true) => "INPUT EQ ON",
             (_, false) => "BYPASSED",
@@ -949,7 +1099,11 @@ impl App {
             egui::FontId::new(12.5, semibold()),
             if on { Color32::BLACK } else { TEXT },
         );
-        let resp = resp.on_hover_text(if mic {
+        focus_outline(ui, &resp, self.accent);
+        resp.widget_info(|| egui::WidgetInfo::selected(if forced { egui::Role::Button } else { egui::Role::Switch }, true, on, text));
+        let resp = resp.on_hover_text(if forced {
+            "Automation controls bypass. Click to review the active rule."
+        } else if mic {
             "Bypass the input (microphone) EQ (Ctrl+B). Outputs have their own switch on the Output EQ page."
         } else {
             "Bypass the EQ (Ctrl+B). Level-matched, so the comparison is fair."
@@ -959,10 +1113,17 @@ impl App {
         }
     }
 
+    fn bypass_rule(&self) -> Option<u64> {
+        engine::bypass_override(&self.st, &self.active_rules).map(|(id, _)| id)
+    }
+
     /// Flip the bypass of whatever the current page edits.
     fn toggle_bypass(&mut self) {
         if self.page == Page::Mic {
             self.st.mic_bypass = !self.st.mic_bypass;
+        } else if self.bypass_rule().is_some() {
+            self.page = Page::Automation;
+            self.notify("An active rule controls bypass. Disable it here to take manual control.", false);
         } else {
             self.st.bypass = !self.st.bypass;
         }
@@ -971,6 +1132,38 @@ impl App {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.add_space(14.0);
+            if let Some(message) = self.save_error.clone() {
+                ui.label(RichText::new("Save failed").color(BAD));
+                if flat(ui, "Retry").clicked() {
+                    self.save_changes();
+                }
+                if flat(ui, "Close without saving").clicked() {
+                    self.st = self.store.saved().clone();
+                    self.save_due = None;
+                    self.preview = None;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                if flat(ui, "Discard edits & reload").clicked() {
+                    let ctx = ui.ctx().clone();
+                    match self.store.reload() {
+                        Ok(()) => self.accept_external(&ctx),
+                        Err(e) => self.save_error = Some(e.to_string()),
+                    }
+                }
+                ui.add(egui::Label::new(RichText::new(&message).color(TEXT)).truncate())
+                    .on_hover_text(&message);
+                return;
+            }
+            if let Some(message) = self.apply_error.clone() {
+                ui.label(RichText::new("EQ apply failed").color(BAD));
+                if flat(ui, "Retry").clicked() {
+                    self.push();
+                }
+                ui.add(egui::Label::new(RichText::new(&message).color(TEXT)).truncate())
+                    .on_hover_text(&message);
+                return;
+            }
             let (dot, text) = match (&self.apo, self.hooked) {
                 (None, _) => (BAD, "Equalizer APO not installed".to_string()),
                 (Some(a), false) => (WARN, format!("Equalizer APO {} · not loading equinox", a.version)),
@@ -985,7 +1178,12 @@ impl App {
             let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 3.5, dot);
             ui.label(RichText::new(text).size(11.5).color(DIM));
-            if !self.active_rules.is_empty() {
+            ui.label(
+                RichText::new(if self.save_due.is_some() { "·  Saving…" } else { "·  Saved" })
+                    .size(12.0)
+                    .color(DIM),
+            );
+            if !self.active_rules.is_empty() && self.toast.is_none() {
                 let names: Vec<String> = self
                     .st
                     .rules
@@ -993,19 +1191,20 @@ impl App {
                     .filter(|r| self.active_rules.contains(&r.id))
                     .map(|r| r.name.clone())
                     .collect();
-                ui.label(RichText::new(format!("·  ⚡ {}", names.join(", "))).size(11.5).color(self.accent));
+                let label = format!("·  ⚡ {}", names.join(", "));
+                ui.add(egui::Label::new(RichText::new(&label).size(12.0).color(self.accent)).truncate())
+                    .on_hover_text(label);
+                return;
             }
             if let Some((msg, _, err)) = &self.toast {
                 ui.add_space(12.0);
-                ui.label(RichText::new(msg).size(11.5).color(if *err { BAD } else { TEXT }));
+                ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(if *err { BAD } else { TEXT })).truncate())
+                    .on_hover_text(msg);
+                return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(14.0);
-                ui.label(
-                    RichText::new("Ctrl+Z undo  ·  Ctrl+B bypass  ·  eqx --help")
-                        .size(11.0)
-                        .color(FAINT),
-                );
+                ui.label(RichText::new("Ctrl+Z undo  ·  Ctrl+B bypass  ·  eqx --help").size(12.0).color(DIM));
             });
         });
     }
@@ -1100,15 +1299,13 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl App {
+    fn layout(&mut self, ui: &mut egui::Ui) {
+        self.layout_with_sidebar(ui, 210.0);
+    }
+
+    fn layout_with_sidebar(&mut self, ui: &mut egui::Ui, sidebar_width: f32) {
         let ctx = ui.ctx().clone();
-        self.poll_jobs();
-        self.poll_update();
-        self.poll_picker();
-        self.sync_target();
-        self.tick(&ctx);
-        self.shortcuts(&ctx);
 
         egui::Panel::top("title")
             .exact_size(52.0)
@@ -1120,10 +1317,11 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, LINE)))
             .show_separator_line(false)
             .show(ui, |ui| self.status_bar(ui));
-        if self.page != Page::Mic || self.target.is_mic() {
+        let waiting = self.page == Page::Eq && self.st.mode == Mode::Auto && !matches!(self.target, Target::Device(_));
+        if self.sidebar_open && !waiting && (self.page == Page::Eq || (self.page == Page::Mic && self.target.is_mic())) {
             egui::Panel::left("setups")
                 .resizable(true)
-                .default_size(210.0)
+                .default_size(sidebar_width)
                 .size_range(150.0..=420.0)
                 .frame(egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, LINE)))
                 .show_separator_line(false)
@@ -1150,16 +1348,52 @@ impl eframe::App for App {
         self.autoeq_modal(&ctx);
         self.miclib_modal(&ctx);
         self.picker_modal(&ctx);
+        self.assignment_modal(&ctx);
         self.resize_edges(ui);
         ui.painter()
             .rect_stroke(ctx.content_rect(), 0.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
     }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if let Some(error) = self.load_error.clone() {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.heading("Unable to load your settings");
+                ui.label(error);
+                ui.label("Your existing file has been preserved. Repair it or restore a backup and retry.");
+                if ui.button("Open data folder").clicked() {
+                    sys::open_path(&equinox::paths::dir());
+                }
+                if ui.button("Retry").clicked() {
+                    *self = Self::new(&ctx);
+                }
+                if ui.button("Close").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            return;
+        }
+        self.poll_jobs();
+        self.poll_update();
+        self.poll_picker();
+        self.tick(&ctx);
+        self.sync_target();
+        self.shortcuts(&ctx);
+        self.layout(ui);
+        if ctx.input(|i| i.viewport().close_requested()) && self.st != *self.store.saved() {
+            self.save_changes();
+            if self.save_error.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
+    }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.st != self.applied {
-            self.push();
+        if self.load_error.is_none() && self.st != *self.store.saved() {
+            self.save_changes();
         }
-        let _ = self.st.save();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1178,16 +1412,4 @@ pub fn centered(ui: &mut egui::Ui, width: f32, body: impl FnOnce(&mut egui::Ui))
             body(ui);
         });
     });
-}
-
-fn mtime() -> Option<SystemTime> {
-    std::fs::metadata(equinox::paths::state_file()).and_then(|m| m.modified()).ok()
-}
-
-/// Open on the device that's playing when in per-device mode.
-fn initial_target(st: &State, devices: &[AudioDevice]) -> Target {
-    match (st.mode, devices.iter().find(|d| d.default)) {
-        (Mode::PerDevice, Some(d)) => Target::Device(d.id.clone()),
-        _ => Target::Global,
-    }
 }

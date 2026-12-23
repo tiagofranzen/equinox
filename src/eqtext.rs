@@ -38,7 +38,9 @@ pub fn parse(text: &str) -> Parsed {
         } else if key == "graphiceq" {
             for pair in rest.split(';') {
                 let mut it = pair.split_whitespace().filter_map(num);
-                if let (Some(f), Some(g)) = (it.next(), it.next()) {
+                if let (Some(f), Some(g)) = (it.next(), it.next())
+                    && f > 0.0
+                {
                     out.graphic.push((f, g));
                 }
             }
@@ -146,7 +148,7 @@ fn csv_pair(line: &str) -> Option<(f32, f32)> {
     let mut it = line.split([',', ';', '\t', ' ']).filter(|s| !s.is_empty());
     let f: f32 = it.next()?.trim().parse().ok()?;
     let g: f32 = it.next()?.trim().parse().ok()?;
-    (f > 0.0 && g.is_finite()).then_some((f, g))
+    (f.is_finite() && f > 0.0 && g.is_finite()).then_some((f, g))
 }
 
 /// One Equalizer APO filter body, e.g. "ON PK Fc 105 Hz Gain 6.5 dB Q 0.700".
@@ -216,6 +218,12 @@ mod tests {
         assert_eq!(g.graphic, vec![(20.0, -1.5), (1000.0, 0.0), (20000.0, 2.25)]);
         let c = parse("frequency,raw\n20,1.0\n1000,0.5\n");
         assert_eq!(c.graphic.len(), 2);
+    }
+
+    #[test]
+    fn invalid_graphic_points_are_ignored() {
+        assert_eq!(parse("GraphicEQ: 0 3; -20 1; 100 2").graphic, vec![(100.0, 2.0)]);
+        assert_eq!(parse("inf,1\n80,2\n100,4").graphic.len(), 2);
     }
 
     #[test]

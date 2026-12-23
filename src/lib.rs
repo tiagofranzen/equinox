@@ -19,6 +19,7 @@ pub mod model;
 pub mod monitor;
 pub mod paths;
 pub mod presets;
+pub mod store;
 pub mod sys;
 pub mod update;
 pub mod wasapi;

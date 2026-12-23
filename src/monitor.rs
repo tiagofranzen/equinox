@@ -134,7 +134,7 @@ unsafe fn session(mic: &str, shared: &Shared) -> windows::core::Result<()> {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let mic_dev = en.GetDevice(&HSTRING::from(crate::sys::endpoint_id(mic, true)))?;
         let out_dev = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let out_id = out_dev.GetId()?.to_string().unwrap_or_default();
+        let out_id = crate::sys::device_id(&out_dev)?;
 
         let cap_client: IAudioClient = mic_dev.Activate(CLSCTX_ALL, None)?;
         let fmt = cap_client.GetMixFormat()?;
@@ -234,8 +234,7 @@ unsafe fn session(mic: &str, shared: &Shared) -> windows::core::Result<()> {
                 last_check = Instant::now();
                 let now = en
                     .GetDefaultAudioEndpoint(eRender, eConsole)
-                    .and_then(|d| d.GetId())
-                    .map(|p| p.to_string().unwrap_or_default());
+                    .and_then(|d| crate::sys::device_id(&d));
                 if now.ok().as_deref() != Some(out_id.as_str()) {
                     break;
                 }

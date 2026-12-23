@@ -25,7 +25,7 @@ impl Context {
             .iter()
             .any(|r| r.enabled && matches!(r.trigger, Trigger::AppRunning { .. }));
         Context {
-            default_device: devices.iter().find(|d| d.default).map(|d| d.id.clone()),
+            default_device: crate::devices::current_output(devices).map(|d| d.id.clone()),
             processes: if needs_procs { crate::sys::processes() } else { HashSet::new() },
             minutes: crate::sys::local_minutes(),
         }
@@ -54,26 +54,88 @@ pub fn rule_active(rule: &Rule, ctx: &Context) -> bool {
     }
 }
 
+fn applies(state: &State, rule: &Rule, ctx: &Context) -> bool {
+    if !rule.enabled || !rule_active(rule, ctx) {
+        return false;
+    }
+    if state.mode == Mode::Auto && ctx.default_device.is_none() {
+        return !matches!(
+            &rule.action,
+            Action::UseSetup {
+                target: Target::Global,
+                ..
+            } | Action::UseProfile {
+                target: Target::Global,
+                ..
+            } | Action::Strength {
+                target: Target::Global,
+                ..
+            }
+        );
+    }
+    true
+}
+
 /// State with every active rule applied in order (later rules win), plus their ids.
 pub fn effective(state: &State, ctx: &Context) -> (State, Vec<u64>) {
     let mut s = state.clone();
+    // Resolve links into independent working chains before applying rules.
+    // Even if two outputs share a setup, a temporary override of one endpoint
+    // must not change its sibling or the underlying saved setup.
+    if state.mode == Mode::Auto {
+        s.mode = Mode::PerDevice;
+        s.global = Chain::FLAT;
+        s.active_setup = None;
+        s.devices.clear();
+        for link in &state.auto_outputs {
+            let d = s.device_mut(&link.id, &link.name);
+            d.follow_global = false;
+            d.chain = state.chain(&Target::Device(link.id.clone())).clone();
+            d.active_setup = link.setup;
+        }
+    }
     let mut active = Vec::new();
-    for r in state.rules.iter().filter(|r| r.enabled && rule_active(r, ctx)) {
+    for r in state.rules.iter().filter(|r| applies(state, r, ctx)) {
+        let action_target = match &r.action {
+            Action::UseSetup { target, .. } | Action::UseProfile { target, .. } | Action::Strength { target, .. } => Some(target),
+            Action::Bypass { .. } => None,
+        };
+        let current;
+        let target = if state.mode == Mode::Auto && action_target == Some(&Target::Global) {
+            let Some(id) = &ctx.default_device else {
+                continue;
+            };
+            current = Target::Device(id.clone());
+            &current
+        } else {
+            action_target.unwrap_or(&Target::Global)
+        };
+        if state.mode == Mode::Auto
+            && let Target::Device(id) = target
+        {
+            s.device_mut(id, "").follow_global = false;
+        }
         active.push(r.id);
         match &r.action {
-            Action::UseSetup { target, setup } => {
+            Action::UseSetup { setup, .. } => {
                 if let Some(x) = s.setups.iter().find(|x| x.id == *setup && !x.mic).cloned() {
                     *s.chain_mut(target) = x.chain;
-                    s.set_active_setup(target, Some(*setup));
+                    if state.mode == Mode::Auto
+                        && let Target::Device(id) = target
+                    {
+                        s.device_mut(id, "").active_setup = Some(*setup);
+                    } else {
+                        s.set_active_setup(target, Some(*setup));
+                    }
                 }
             }
-            Action::UseProfile { target, profile } => {
+            Action::UseProfile { profile, .. } => {
                 if s.profile(*profile).is_some() {
                     s.chain_mut(target).profile = Some(*profile);
                 }
             }
             Action::Bypass { on } => s.bypass = *on,
-            Action::Strength { target, value } => s.chain_mut(target).strength = value.clamp(0.0, 1.5),
+            Action::Strength { value, .. } => s.chain_mut(target).strength = value.clamp(0.0, 1.5),
         }
     }
     (s, active)
@@ -144,7 +206,7 @@ pub fn render(state: &State, devices: &[AudioDevice]) -> String {
     }
     match state.mode {
         Mode::Global => emit(&mut s, state, &state.global, state.bypass),
-        Mode::PerDevice => {
+        Mode::PerDevice | Mode::Auto => {
             // Devices with their own chain get a section each; the rest share one.
             let (own, follow): (Vec<&AudioDevice>, Vec<&AudioDevice>) =
                 devices.iter().partition(|d| state.owns_chain(&Target::Device(d.id.clone())));
@@ -216,6 +278,32 @@ pub struct Report {
 /// Evaluate rules, render and write the Equalizer APO file (only if it changed).
 pub fn apply(state: &State, devices: &[AudioDevice], ctx: &Context) -> Report {
     let (eff, active_rules) = effective(state, ctx);
+    apply_effective(&eff, devices, active_rules)
+}
+
+/// Detect external changes without re-rendering every chain on an idle tick.
+pub type ConfigStamp = Option<(Option<std::time::SystemTime>, Option<std::time::SystemTime>)>;
+
+pub fn config_stamp() -> ConfigStamp {
+    let a = apo::detect()?;
+    let stamp = |path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    Some((stamp(a.main_config()), stamp(a.our_file())))
+}
+
+/// Later rules take precedence. Return both the controlling ID and the
+/// actual output bypass so every interface can label the override.
+pub fn bypass_override(state: &State, active: &[u64]) -> Option<(u64, bool)> {
+    state.rules.iter().rev().find_map(|rule| match rule.action {
+        Action::Bypass { on } if active.contains(&rule.id) => Some((rule.id, on)),
+        _ => None,
+    })
+}
+
+pub fn active_rules(state: &State, ctx: &Context) -> Vec<u64> {
+    state.rules.iter().filter(|r| applies(state, r, ctx)).map(|r| r.id).collect()
+}
+
+pub fn apply_effective(eff: &State, devices: &[AudioDevice], active_rules: Vec<u64>) -> Report {
     let mut rep = Report {
         active_rules,
         ..Default::default()
@@ -225,10 +313,12 @@ pub fn apply(state: &State, devices: &[AudioDevice], ctx: &Context) -> Report {
         return rep;
     };
     rep.hooked = a.hooked();
-    match a.write(&render(&eff, devices)) {
+    match a.write(&render(eff, devices)) {
         Ok(w) => {
             rep.written = w;
-            crate::effectpack::sync_name(&eff);
+            if std::env::var_os("EQUINOX_APO_CONFIG").is_none() {
+                crate::effectpack::sync_name(eff);
+            }
         }
         Err(e) => rep.error = Some(format!("can't write {}: {e}", a.our_file().display())),
     }
@@ -315,10 +405,9 @@ mod tests {
         let preset = s.find_profile("bass boost").unwrap();
         s.global.profile = Some(preset);
         let before = s.profile(preset).unwrap().clone();
-        let base = s.clone();
-        // An edit that lands on the preset moves onto a private copy.
-        s.profile_mut(preset).unwrap().tone.bass += 3.0;
-        s.fork_edited_preset(&t, &base);
+        // All editors copy a preset before the first change.
+        let id = s.editable_profile(&t);
+        s.profile_mut(id).unwrap().tone.bass += 3.0;
         s.sync_setups();
         assert_eq!(s.profile(preset).unwrap(), &before);
         let mine = s.global.profile.unwrap();
@@ -460,7 +549,13 @@ mod tests {
                 setup: a,
             },
         });
-        let (eff, active) = effective(&s, &Context { minutes: 23 * 60, ..Default::default() });
+        let (eff, active) = effective(
+            &s,
+            &Context {
+                minutes: 23 * 60,
+                ..Default::default()
+            },
+        );
         assert_eq!(active, vec![rid]);
         assert_eq!(eff.active_setup, Some(a));
         assert!((eff.global.balance - 2.0).abs() < 1e-6);

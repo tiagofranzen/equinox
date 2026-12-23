@@ -138,7 +138,7 @@ unsafe fn capture_session(source: &Source, ring: &Mutex<Ring>, stop: &AtomicBool
             Source::Output => (en.GetDefaultAudioEndpoint(eRender, eConsole)?, AUDCLNT_STREAMFLAGS_LOOPBACK),
             Source::Mic(guid) => (en.GetDevice(&HSTRING::from(crate::sys::endpoint_id(guid, true)))?, 0),
         };
-        let dev_id = dev.GetId()?.to_string().unwrap_or_default();
+        let dev_id = crate::sys::device_id(&dev)?;
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
         let fmt = client.GetMixFormat()?;
         let format = Format::read(fmt);
@@ -187,8 +187,7 @@ unsafe fn capture_session(source: &Source, ring: &Mutex<Ring>, stop: &AtomicBool
                 last_check = Instant::now();
                 let now = en
                     .GetDefaultAudioEndpoint(eRender, eConsole)
-                    .and_then(|d| d.GetId())
-                    .map(|p| p.to_string().unwrap_or_default());
+                    .and_then(|d| crate::sys::device_id(&d));
                 if now.ok().as_deref() != Some(dev_id.as_str()) {
                     break;
                 }

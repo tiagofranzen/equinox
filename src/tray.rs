@@ -2,7 +2,8 @@
 //! and the loop that re-applies when rules, devices or the state file change.
 //! Equalizer APO keeps the EQ running on its own; this only adds automation.
 
-use std::time::{Duration, Instant, SystemTime};
+use equinox::store::Store;
+use std::time::{Duration, Instant};
 
 use equinox::devices::{self, AudioDevice};
 use equinox::engine;
@@ -26,7 +27,10 @@ const HK_PREV: i32 = 3;
 
 struct Agent {
     st: State,
-    mtime: Option<SystemTime>,
+    store: Store,
+    config_stamp: engine::ConfigStamp,
+    active_rules: Vec<u64>,
+    retry_apply: bool,
     devices: Vec<AudioDevice>,
     tray: TrayIcon,
     open: MenuItem,
@@ -103,10 +107,6 @@ pub fn run() {
     }
 }
 
-fn mtime() -> Option<SystemTime> {
-    std::fs::metadata(equinox::paths::state_file()).and_then(|m| m.modified()).ok()
-}
-
 fn icon(bypassed: bool) -> Icon {
     let tint = if bypassed { [90, 90, 96] } else { [125, 249, 255] };
     Icon::from_rgba(equinox::icon::icon_rgba_tinted(32, tint), 32, 32).expect("icon")
@@ -114,7 +114,8 @@ fn icon(bypassed: bool) -> Icon {
 
 impl Agent {
     fn new() -> Result<Agent, Box<dyn std::error::Error>> {
-        let st = State::load();
+        let store = Store::open()?;
+        let st = store.saved().clone();
         let menu = Menu::new();
         let open = MenuItem::new("Open equinox", true, None);
         let enabled = CheckMenuItem::new("Equalizer on", true, !st.bypass, None);
@@ -135,7 +136,10 @@ impl Agent {
             .with_menu_on_left_click(false)
             .build()?;
         let mut a = Agent {
-            mtime: mtime(),
+            store,
+            config_stamp: None,
+            active_rules: Vec::new(),
+            retry_apply: true,
             devices: devices::list(),
             tray,
             open,
@@ -151,45 +155,77 @@ impl Agent {
             repaired: Default::default(),
             st,
         };
-        a.sync_ui();
+        a.refresh(true);
         Ok(a)
     }
 
     /// The chain the tray and hotkeys act on: whatever is playing right now.
     fn target(&self) -> Target {
-        match (self.st.mode, self.devices.iter().find(|d| d.default)) {
-            (Mode::PerDevice, Some(d)) => Target::Device(d.id.clone()),
-            _ => Target::Global,
-        }
+        devices::output_target(self.st.mode, &self.devices)
     }
 
     fn save_apply(&mut self) {
-        let _ = self.st.save();
-        self.mtime = mtime();
+        if let Err(e) = self.store.save(&mut self.st) {
+            let _ = self.store.reload();
+            self.st = self.store.saved().clone();
+            self.refresh(true);
+            let _ = self.tray.set_tooltip(Some(format!("Equinox save failed · {e}")));
+            return;
+        }
+        self.refresh(true);
+    }
+
+    fn refresh(&mut self, changed: bool) {
+        if changed
+            && devices::link_new_outputs(&mut self.st, &self.devices)
+            && let Err(e) = self.store.save(&mut self.st)
+        {
+            self.st = self.store.saved().clone();
+            let _ = self.tray.set_tooltip(Some(format!("Unable to remember output · {e}")));
+            self.retry_apply = true;
+            return;
+        }
         let ctx = engine::Context::capture(&self.st, &self.devices);
-        engine::apply(&self.st, &self.devices, &ctx);
-        self.sync_ui();
+        let stamp = engine::config_stamp();
+        if !changed && !self.retry_apply && stamp == self.config_stamp && engine::active_rules(&self.st, &ctx) == self.active_rules {
+            return;
+        }
+        let (eff, active) = engine::effective(&self.st, &ctx);
+        self.active_rules = active;
+        self.retry_apply = true;
+        // Don't replace a live drag preview with an older saved curve.
+        if let Ok(_preview) = self.store.preview_lock()
+            && let Ok(report) = self
+                .store
+                .publish(|| engine::apply_effective(&eff, &self.devices, self.active_rules.clone()))
+        {
+            self.retry_apply = report.error.is_some() && stamp.is_some();
+            self.config_stamp = engine::config_stamp();
+        }
+        self.sync_ui(&eff);
     }
 
     /// Returns false when the agent should exit.
     fn tick(&mut self) -> bool {
-        let m = mtime();
-        if m != self.mtime {
-            self.mtime = m;
-            self.st = State::load();
+        let changed = self.store.changed();
+        if changed {
+            if let Err(e) = self.store.reload() {
+                let _ = self.tray.set_tooltip(Some(format!("Equinox reload failed · {e}")));
+                return true;
+            }
+            self.st = self.store.saved().clone();
         }
         if !self.st.settings.agent {
             return false;
         }
-        self.devices = devices::list();
-        let ctx = engine::Context::capture(&self.st, &self.devices);
-        // Only writes when rules, devices or state changed the rendered text.
-        engine::apply(&self.st, &self.devices, &ctx);
+        let devices = devices::list();
+        let changed = changed || devices != self.devices;
+        self.devices = devices;
+        self.refresh(changed);
         self.ticks = self.ticks.wrapping_add(1);
         if self.ticks % 15 == 1 && self.st.settings.fix_enhancements {
             self.repair_microphones();
         }
-        self.sync_ui();
         true
     }
 
@@ -204,9 +240,7 @@ impl Agent {
         }
     }
 
-    fn sync_ui(&mut self) {
-        let ctx = engine::Context::capture(&self.st, &self.devices);
-        let (eff, active) = engine::effective(&self.st, &ctx);
+    fn sync_ui(&mut self, eff: &State) {
         let t = self.target();
         let ch = eff.chain(&t);
         let label = eff
@@ -220,10 +254,15 @@ impl Agent {
         } else {
             format!("equinox: {label}")
         };
-        if let Some(c) = &ch.correction {
+        if self.st.mode == Mode::Auto {
+            tip = match devices::current_output(&self.devices) {
+                Some(d) => format!("Auto · {} · {}", d.short(), if eff.bypass { "Bypassed" } else { &label }),
+                None => "Auto · Waiting for a Windows playback device".into(),
+            };
+        } else if let Some(c) = &ch.correction {
             tip += &format!(" + {}", c.name);
         }
-        if !active.is_empty() {
+        if !self.active_rules.is_empty() {
             tip += " ⚡";
         }
         let _ = self.tray.set_tooltip(Some(tip));
@@ -231,7 +270,14 @@ impl Agent {
             let _ = self.tray.set_icon(Some(icon(eff.bypass)));
             self.last_bypass = Some(eff.bypass);
         }
-        self.enabled.set_checked(!self.st.bypass);
+        self.enabled.set_checked(!eff.bypass);
+        let forced = engine::bypass_override(&self.st, &self.active_rules).is_some();
+        self.enabled.set_enabled(!forced);
+        self.enabled.set_text(if forced {
+            "Equalizer on (controlled by automation)"
+        } else {
+            "Equalizer on"
+        });
         self.startup.set_checked(sys::autostart_enabled());
 
         // Output setups only: the tray and hotkeys act on what's playing.
@@ -247,7 +293,9 @@ impl Agent {
             }
             self.setup_sig = sig;
         }
-        let current = self.st.active_setup_for(&t);
+        self.setups
+            .set_enabled(self.st.mode != Mode::Auto || matches!(t, Target::Device(_)));
+        let current = eff.active_setup_for(&t);
         for (_, id, item) in &self.setup_items {
             item.set_checked(Some(*id) == current);
         }
@@ -270,12 +318,19 @@ impl Agent {
             self.save_apply();
         } else if id == *self.startup.id() {
             let _ = sys::set_autostart(self.startup.is_checked());
-            self.sync_ui();
+            self.refresh(true);
         } else if id == *self.quit.id() {
             return false;
         } else if let Some((_, sid, _)) = self.setup_items.iter().find(|(mid, _, _)| *mid == id) {
             let (sid, t) = (*sid, self.target());
-            self.st.apply_setup(&t, sid);
+            if self.st.mode == Mode::Auto {
+                let Some(d) = devices::current_output(&self.devices) else {
+                    return true;
+                };
+                self.st.assign_output(&d.id, &d.label(), Some(sid));
+            } else {
+                self.st.apply_setup(&t, sid);
+            }
             self.st.bypass = false;
             self.save_apply();
         }
@@ -284,6 +339,7 @@ impl Agent {
 
     fn hotkey(&mut self, id: i32) {
         match id {
+            HK_TOGGLE if !self.enabled.is_enabled() => return,
             HK_TOGGLE => self.st.bypass = !self.st.bypass,
             HK_NEXT | HK_PREV => {
                 let t = self.target();
@@ -292,13 +348,21 @@ impl Agent {
                     return;
                 }
                 let n = ids.len();
-                let cur = self
-                    .st
-                    .active_setup_for(&t)
-                    .and_then(|sid| ids.iter().position(|&s| s == sid))
-                    .unwrap_or(0);
-                let next = if id == HK_NEXT { (cur + 1) % n } else { (cur + n - 1) % n };
-                self.st.apply_setup(&t, ids[next]);
+                let current = self.st.active_setup_for(&t).and_then(|sid| ids.iter().position(|&s| s == sid));
+                let next = match (current, id) {
+                    (Some(cur), HK_NEXT) => (cur + 1) % n,
+                    (Some(cur), _) => (cur + n - 1) % n,
+                    (None, HK_NEXT) => 0,
+                    (None, _) => n - 1,
+                };
+                if self.st.mode == Mode::Auto {
+                    let Some(d) = devices::current_output(&self.devices) else {
+                        return;
+                    };
+                    self.st.assign_output(&d.id, &d.label(), Some(ids[next]));
+                } else {
+                    self.st.apply_setup(&t, ids[next]);
+                }
                 self.st.bypass = false;
             }
             _ => return,

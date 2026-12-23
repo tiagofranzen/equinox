@@ -129,7 +129,8 @@ impl App {
         // Rules act on outputs, so they offer output setups and profiles.
         let setups: Vec<(u64, String)> = self.st.setups.iter().filter(|x| !x.mic).map(|x| (x.id, x.name.clone())).collect();
         let profiles: Vec<(u64, String)> = self.st.profiles_for(false).map(|p| (p.id, p.name.clone())).collect();
-        let per_device = self.st.mode == Mode::PerDevice;
+        let per_device = self.st.mode != Mode::Global;
+        let auto = self.st.mode == Mode::Auto;
         let accent = self.accent;
         let frame = if active {
             card().stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.5)))
@@ -139,7 +140,7 @@ impl App {
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                switch(ui, &mut r.enabled, accent);
+                switch(ui, &mut r.enabled, accent, &r.name);
                 ui.add(
                     egui::TextEdit::singleline(&mut r.name)
                         .frame(egui::Frame::NONE)
@@ -289,6 +290,7 @@ impl App {
                 }
                 let target_combo = |ui: &mut Ui, t: &mut Target, salt: (&str, u64)| {
                     let label = |t: &Target| match t {
+                        Target::Global if auto => "Windows output".to_string(),
                         Target::Global if per_device => "Default".to_string(),
                         Target::Global => "All devices".to_string(),
                         Target::Device(id) | Target::Mic(id) => devices
@@ -349,7 +351,11 @@ impl App {
                     Action::Strength { target, value } => {
                         ui.allocate_ui_with_layout(vec2(220.0, 26.0), Layout::left_to_right(Align::Center), |ui| {
                             let mut v = *value * 100.0;
-                            if hslider(ui, &mut v, 0.0..=150.0, VIOLET, Some(100.0), false, |v| format!("{v:.0} %")).changed() {
+                            if hslider(ui, &mut v, 0.0..=150.0, VIOLET, Some(100.0), "Correction strength", |v| {
+                                format!("{v:.0} %")
+                            })
+                            .changed()
+                            {
                                 *value = v / 100.0;
                             }
                         });

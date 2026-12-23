@@ -1,0 +1,359 @@
+use super::*;
+use equinox::model::{Action, Rule, Trigger};
+
+fn editor() -> (egui::Context, App) {
+    let ctx = egui::Context::default();
+    let mut app = App::from_store(
+        &ctx,
+        Store::default(),
+        vec![AudioDevice {
+            id: "dac".into(),
+            name: "Headphones".into(),
+            interface: "DAC".into(),
+            form: devices::Form::Headphones,
+            active: true,
+            default: true,
+            apo: true,
+            capture: false,
+        }],
+    );
+    app.apo = Some(Apo {
+        install: Default::default(),
+        config: Default::default(),
+        version: "test".into(),
+    });
+    app.hooked = true;
+    app.pack = equinox::effectpack::Status::Installed;
+    (ctx, app)
+}
+
+// Use real egui layout and font measurements without starting Windows audio or workers.
+fn render(ctx: &egui::Context, app: &mut App, w: f32, h: f32) -> HashMap<String, egui::Rect> {
+    render_sidebar(ctx, app, w, h, 210.0, vec![])
+}
+
+fn render_sidebar(
+    ctx: &egui::Context,
+    app: &mut App,
+    w: f32,
+    h: f32,
+    width: f32,
+    mut events: Vec<egui::Event>,
+) -> HashMap<String, egui::Rect> {
+    let mut labels = HashMap::new();
+    for _ in 0..3 {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: std::mem::take(&mut events),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h))),
+                ..Default::default()
+            },
+            |ui| app.layout_with_sidebar(ui, width),
+        );
+        output.textures_delta.clear();
+        labels.clear();
+        for item in output.shapes {
+            if let egui::Shape::Text(txt) = &item.shape {
+                labels.insert(
+                    txt.galley.text().trim().to_owned(),
+                    egui::Rect::from_min_size(txt.pos, txt.galley.size()),
+                );
+            }
+        }
+    }
+    labels
+}
+
+#[test]
+fn editor_fits_minimum_and_desktop_windows() {
+    for (w, h) in [(980.0, 680.0), (1240.0, 820.0)] {
+        let (ctx, mut app) = editor();
+        app.st.add_setup(&Target::Global, "A long studio setup that needs to be truncated");
+        app.st.settings.advanced = false;
+        let simple = render(&ctx, &mut app, w, h);
+        let rect = |s: &str| *simple.get(s).unwrap_or_else(|| panic!("{s} missing at {w}: {:?}", simple.keys()));
+        assert!(rect("Bass").right() < rect("Air").left());
+        assert!(rect("Air").bottom() < h - 30.0 && rect("Air").right() < w);
+        app.st.settings.advanced = true;
+        let advanced = render(&ctx, &mut app, w, h);
+        let add = advanced.get("+ Add band").unwrap_or_else(|| panic!("{:?}", advanced.keys()));
+        assert!(add.bottom() < advanced["FREQUENCY"].top() && add.right() < w, "{add:?} at {w}");
+    }
+}
+
+#[test]
+fn advanced_view_leaves_flat_microphone_untouched() {
+    let (ctx, mut app) = editor();
+    app.page = Page::Mic;
+    app.target = Target::Mic("mic".into());
+    app.mics.push(AudioDevice {
+        id: "mic".into(),
+        name: "Microphone".into(),
+        interface: "USB".into(),
+        form: devices::Form::Microphone,
+        active: true,
+        default: true,
+        apo: true,
+        capture: true,
+    });
+    app.st.settings.advanced = true;
+    let before = app.st.clone();
+    let labels = render(&ctx, &mut app, 980.0, 680.0);
+    assert!(labels.contains_key("+ Add band"));
+    assert_eq!(before, app.st);
+}
+
+#[test]
+fn pending_correction_tracks_setup_and_owner() {
+    let mut st = State::default();
+    let (_, rx) = channel();
+    let job = PendingCorrection::new(&st, Target::Global, rx);
+    assert!(job.current(&st));
+    st.add_setup(&Target::Global, "Other");
+    assert!(!job.current(&st));
+    let (_, rx) = channel();
+    let job = PendingCorrection::new(&st, Target::Device("dac".into()), rx);
+    st.mode = Mode::PerDevice;
+    st.detach_device("dac", "Headphones");
+    assert!(!job.current(&st));
+}
+
+#[test]
+fn bypass_shortcut_preserves_rule_and_manual_setting() {
+    let (_, mut app) = editor();
+    app.st.rules.push(Rule {
+        id: 33,
+        name: "Night".into(),
+        enabled: true,
+        trigger: Trigger::DefaultDevice { device: "dac".into() },
+        action: Action::Bypass { on: true },
+    });
+    app.active_rules.push(33);
+    let st = app.st.clone();
+    app.toggle_bypass();
+    assert_eq!(app.st, st);
+    assert!(app.page == Page::Automation);
+}
+#[test]
+fn wide_sidebar_leaves_controls_reachable() {
+    let (ctx, mut app) = editor();
+    app.st.settings.advanced = false;
+    app.st.add_setup(&Target::Global, "First");
+    app.st.add_setup(&Target::Global, "Second");
+    let labels = render_sidebar(&ctx, &mut app, 980.0, 680.0, 420.0, vec![]);
+    assert!(labels["Bass"].left() > 420.0 && labels["Air"].right() < 980.0);
+    assert!(labels["Advanced"].right() < 980.0 && labels["EQ files"].right() < labels["Simple"].left());
+    let pos = labels["First"].center();
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    render_sidebar(
+        &ctx,
+        &mut app,
+        980.0,
+        680.0,
+        420.0,
+        vec![egui::Event::PointerMoved(pos), pointer(true), pointer(false)],
+    );
+    assert_eq!(app.st.active_setup, app.st.find_setup("First", false));
+    let scroll = || {
+        vec![
+            egui::Event::PointerMoved(egui::pos2(920.0, 560.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                delta: vec2(0.0, -150.0),
+                modifiers: Default::default(),
+            },
+        ]
+    };
+    let mut lower = HashMap::new();
+    for _ in 0..5 {
+        lower = render_sidebar(&ctx, &mut app, 980.0, 680.0, 420.0, scroll());
+    }
+    let balance = lower.get("Balance").unwrap_or_else(|| panic!("{:?}", lower.keys()));
+    assert!(balance.right() < 980.0 && balance.bottom() < 650.0, "{balance:?}");
+    assert_eq!(app.st.global.balance, 0.0);
+}
+
+#[test]
+fn keyboard_fader_adjusts_and_resets() {
+    let ctx = egui::Context::default();
+    let mut value = 0.0;
+    let mut frame = |key: Option<egui::Key>, shift| {
+        let modifiers = egui::Modifiers {
+            shift,
+            ..Default::default()
+        };
+        let mut events = vec![egui::Event::ModifiersChanged(modifiers)];
+        events.extend(key.into_iter().map(|key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let resp = fader(ui, &mut value, 12.0, "Bass", "", Color32::WHITE);
+                if key.is_none() {
+                    resp.request_focus();
+                }
+            },
+        );
+        output.textures_delta.clear();
+        value
+    };
+    frame(None, false);
+    frame(None, false);
+    assert_eq!(frame(Some(egui::Key::ArrowUp), false), 0.5);
+    assert_eq!(frame(Some(egui::Key::ArrowRight), true), 0.6);
+    assert_eq!(frame(Some(egui::Key::Home), false), 0.0);
+}
+
+#[test]
+fn cancelled_setup_leaves_editor_unchanged() {
+    let (_, mut app) = editor();
+    app.hooked = false;
+    app.picker.open = true;
+    let (tx, rx) = channel();
+    app.picker.job = Some(rx);
+    tx.send(Err(equinox::apo_setup::SetupError::Cancelled)).unwrap();
+    let before = app.st.clone();
+    app.poll_picker();
+    assert!(!app.hooked && !app.picker.open && app.picker.job.is_none());
+    assert_eq!(before, app.st);
+}
+#[test]
+fn active_bypass_is_shown_consistently() {
+    let (ctx, mut app) = editor();
+    app.st.rules.push(Rule {
+        id: 33,
+        name: "Night".into(),
+        enabled: true,
+        trigger: Trigger::DefaultDevice { device: "dac".into() },
+        action: Action::Bypass { on: true },
+    });
+    let mut earlier = app.st.rules[0].clone();
+    earlier.action = Action::Bypass { on: false };
+    earlier.id = 32;
+    earlier.name = "Earlier".into();
+    app.st.rules.insert(0, earlier);
+    let before = app.st.clone();
+    app.rule_ctx.default_device = Some("dac".into());
+    (app.effective, app.active_rules) = engine::effective(&app.st, &app.rule_ctx);
+    let labels = render(&ctx, &mut app, 1240.0, 820.0);
+    for label in ["RULE · BYPASSED", "Bypass · flat", "Bypassed"] {
+        assert!(labels.contains_key(label), "{label} missing: {:?}", labels.keys());
+    }
+    assert!(labels.keys().all(|s| !s.starts_with("No clipping")));
+    assert!(labels.keys().all(|s| !s.contains("forced on")));
+    assert_eq!(app.st, before);
+    assert!(!app.st.bypass);
+}
+
+#[test]
+fn closing_search_discards_its_receiver() {
+    let (_, mut app) = editor();
+    let (tx, rx) = channel();
+    app.aeq.pending = Some(PendingCorrection::new(&app.st, Target::Global, rx));
+    app.aeq.close();
+    assert!(tx.send(Err("late response".into())).is_err());
+}
+#[test]
+fn late_completion_can_only_be_recovered_explicitly() {
+    let (ctx, mut app) = editor();
+    let original = app.st.add_setup(&Target::Global, "Studio");
+    let (tx, rx) = channel();
+    app.aeq.pending = Some(PendingCorrection::new(&app.st, Target::Global, rx));
+    app.st.add_setup(&Target::Global, "Headphones");
+    app.st.bypass = true;
+    let before = app.st.clone();
+    tx.send(Ok(Correction {
+        name: "Test".into(),
+        source: "Fixture".into(),
+        filters: vec![],
+        graphic: vec![],
+    }))
+    .unwrap();
+    app.poll_jobs();
+    assert_eq!(before, app.st);
+    assert_eq!(app.aeq.offer.as_ref().unwrap().0, original);
+    let labels = render(&ctx, &mut app, 980.0, 680.0);
+    assert!(labels.contains_key("Apply to saved setup"));
+    let pos = labels["Apply to saved setup"].center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    render_sidebar(
+        &ctx,
+        &mut app,
+        980.0,
+        680.0,
+        210.0,
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+    );
+    assert!(app.st.bypass);
+    assert_eq!(app.st.global, before.global);
+    assert_eq!(app.st.setup(original).unwrap().chain.correction.as_ref().unwrap().name, "Test");
+}
+#[test]
+fn auto_follows_windows_and_keeps_assignments_in_reach() {
+    let (ctx, mut app) = editor();
+    let a = app.st.add_setup(&Target::Global, "Audio Technica ATH-M50xSTS-WL");
+    let b = app.st.add_setup(&Target::Global, "Desk");
+    app.devices[0].interface = "ATH-M50xSTS-WL".into();
+    let mut desk = app.devices[0].clone();
+    desk.id = "desk".into();
+    desk.interface = "Desktop DAC".into();
+    desk.default = false;
+    app.devices.push(desk);
+    app.st.mode = Mode::Auto;
+    devices::link_new_outputs(&mut app.st, &app.devices);
+    app.st.assign_output("desk", "Desktop DAC", Some(b));
+    app.sync_target();
+    assert_eq!(app.st.active_setup_for(&app.target), Some(a));
+    let before = app.st.clone();
+    app.devices[1].default = true;
+    app.devices[0].default = false;
+    app.sync_target();
+    assert_eq!(app.st.active_setup_for(&app.target), Some(b));
+    let labels = render_sidebar(&ctx, &mut app, 980.0, 680.0, 420.0, vec![]);
+    let assign = labels["Assign setups…"];
+    assert!(assign.right() < 980.0 && assign.left() > labels["Per device"].right());
+    assert!(labels["Desk"].right() < 980.0);
+    let pos = assign.center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let modal = render_sidebar(
+        &ctx,
+        &mut app,
+        980.0,
+        680.0,
+        420.0,
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+    );
+    assert!(app.assignments_open);
+    assert!(modal.contains_key("Windows default") && modal.contains_key("Connected"));
+    app.assignments_open = false;
+    app.devices.clear();
+    app.sync_target();
+    let labels = render(&ctx, &mut app, 980.0, 680.0);
+    assert!(labels.contains_key("Waiting for a Windows playback device"));
+    assert_eq!(app.st, before);
+}

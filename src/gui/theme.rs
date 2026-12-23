@@ -13,7 +13,7 @@ pub const CARD: Color32 = Color32::from_rgb(7, 7, 8);
 pub const RAISED: Color32 = Color32::from_rgb(16, 16, 18);
 pub const LINE: Color32 = Color32::from_rgb(26, 26, 29);
 pub const FAINT: Color32 = Color32::from_rgb(44, 44, 48);
-pub const DIM: Color32 = Color32::from_rgb(120, 120, 128);
+pub const DIM: Color32 = Color32::from_rgb(154, 154, 166);
 pub const TEXT: Color32 = Color32::from_rgb(228, 228, 232);
 pub const WHITE: Color32 = Color32::from_rgb(250, 250, 252);
 pub const VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
@@ -131,9 +131,9 @@ pub fn style(ctx: &egui::Context, accent: Color32) {
         s.spacing.interact_size.y = 26.0;
         s.spacing.slider_rail_height = 4.0;
         s.spacing.combo_width = 160.0;
-        s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(13.5));
+        s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
         s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(13.5));
-        s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(11.5));
+        s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(12.0));
         s.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(12.5));
     });
 }
@@ -148,7 +148,7 @@ pub fn card() -> egui::Frame {
 
 /// Small uppercase section label.
 pub fn caption(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text.to_uppercase()).size(10.5).color(DIM).extra_letter_spacing(1.4));
+    ui.label(RichText::new(text.to_uppercase()).size(11.5).color(DIM).extra_letter_spacing(1.0));
 }
 
 pub fn heading(ui: &mut Ui, text: &str) -> Response {
@@ -179,14 +179,85 @@ pub fn flat(ui: &mut Ui, text: impl Into<RichText>) -> Response {
     ui.add(egui::Button::new(text.into()).frame(false))
 }
 
+pub fn focus_outline(ui: &Ui, resp: &Response, accent: Color32) {
+    if resp.has_focus() {
+        ui.painter()
+            .rect_stroke(resp.rect.expand(2.0), 6.0, Stroke::new(1.5, accent), StrokeKind::Inside);
+    }
+}
+
+/// A focused control owns the arrow keys. Unfocused controls let the page scroll.
+fn adjust(ui: &Ui, resp: &Response, value: &mut f32, range: std::ops::RangeInclusive<f32>, reset: f32) {
+    if !resp.enabled() {
+        return;
+    }
+    let step = if *range.end() >= 100.0 { 5.0 } else { 0.5 };
+    use egui::accesskit::{Action, ActionData};
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        node.set_min_numeric_value((*range.start()).into());
+        node.set_max_numeric_value((*range.end()).into());
+        node.set_numeric_value_step(step as f64);
+        node.add_action(Action::SetValue);
+        node.add_action(Action::Increment);
+        node.add_action(Action::Decrement);
+    });
+    ui.input(|input| {
+        for request in input.accesskit_action_requests(resp.id, Action::SetValue) {
+            if let Some(ActionData::NumericValue(n)) = request.data
+                && n.is_finite()
+            {
+                *value = (n as f32).clamp(*range.start(), *range.end());
+            }
+        }
+        let steps = input.accesskit_action_requests(resp.id, Action::Increment).count() as f32
+            - input.accesskit_action_requests(resp.id, Action::Decrement).count() as f32;
+        if steps != 0.0 {
+            *value = (*value + steps * step).clamp(*range.start(), *range.end());
+        }
+    });
+    if !resp.has_focus() {
+        return;
+    }
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            resp.id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        )
+    });
+    let delta = ui.input_mut(|input| {
+        use egui::Key;
+        let mut steps = (input.num_presses(Key::ArrowUp) + input.num_presses(Key::ArrowRight)) as f32
+            - (input.num_presses(Key::ArrowDown) + input.num_presses(Key::ArrowLeft)) as f32;
+        if resp.hovered() {
+            let scroll = std::mem::take(&mut input.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                steps += scroll.signum() * (scroll.abs() / 50.0).clamp(0.2, 1.0);
+            }
+        }
+        if input.key_pressed(Key::Home) {
+            return reset - *value;
+        }
+        steps * step * if input.modifiers.shift { 0.2 } else { 1.0 }
+    });
+    if delta != 0.0 {
+        *value = (*value + delta).clamp(*range.start(), *range.end());
+    }
+}
+
 /// iOS-style switch.
-pub fn switch(ui: &mut Ui, on: &mut bool, accent: Color32) -> Response {
+pub fn switch(ui: &mut Ui, on: &mut bool, accent: Color32, label: &str) -> Response {
     let size = vec2(36.0, 20.0);
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, resp.enabled(), *on, label));
+    focus_outline(ui, &resp, accent);
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
     let p = ui.painter();
     let bg = lerp_color(Color32::from_rgb(38, 38, 42), accent, t);
@@ -212,7 +283,7 @@ pub fn switch_row(ui: &mut Ui, on: &mut bool, accent: Color32, title: &str, desc
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            changed = switch(ui, on, accent).changed();
+            changed = switch(ui, on, accent, title).changed();
         });
     });
     changed
@@ -228,6 +299,8 @@ pub fn chip(ui: &mut Ui, selected: bool, accent: Color32, text: &str, dot: Optio
     let dot_w = if dot.is_some() { 12.0 } else { 0.0 };
     let size = vec2(galley.size().x + pad.x * 2.0 + dot_w, galley.size().y + pad.y * 2.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), selected, text));
+    focus_outline(ui, &resp, accent);
     let p = ui.painter();
     let (fill, stroke) = if selected {
         (accent.gamma_multiply(0.14), Stroke::new(1.0, accent.gamma_multiply(0.8)))
@@ -293,20 +366,19 @@ pub fn fader(ui: &mut Ui, value: &mut f32, range: f32, label: &str, hint: &str, 
         let fine = ui.input(|i| i.modifiers.shift);
         *value -= resp.drag_delta().y * (2.0 * range / track.height()) * if fine { 0.2 } else { 1.0 };
     }
-    if resp.hovered() {
-        let s = ui.input(|i| i.smooth_scroll_delta.y);
-        if s != 0.0 {
-            *value += s.signum() * 0.5 * (s.abs() / 50.0).clamp(0.2, 1.0);
-        }
-    }
+    adjust(ui, &resp, value, -range..=range, 0.0);
     if resp.double_clicked() {
         *value = 0.0;
     }
-    *value = (value.clamp(-range, range) * 10.0).round() / 10.0;
+    if *value != before {
+        *value = (value.clamp(-range, range) * 10.0).round() / 10.0;
+    }
     if *value != before {
         resp.mark_changed();
     }
     let p = ui.painter();
+    resp.widget_info(|| egui::WidgetInfo::slider(resp.enabled(), (*value).into(), label));
+    focus_outline(ui, &resp, accent);
     let active = resp.dragged() || resp.hovered();
     let vt = if value.abs() < 0.05 {
         "0.0".to_string()
@@ -365,10 +437,11 @@ pub fn hslider(
     range: std::ops::RangeInclusive<f32>,
     accent: Color32,
     reset: Option<f32>,
-    bipolar: bool,
+    label: &str,
     fmt: impl Fn(f32) -> String,
 ) -> Response {
     let center = reset;
+    let bipolar = *range.start() < 0.0;
     let w = ui.available_width();
     let (rect, mut resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click_and_drag());
     let track = Rect::from_min_max(
@@ -387,13 +460,12 @@ pub fn hslider(
     {
         *value = c;
     }
-    if resp.hovered() {
-        let s = ui.input(|i| i.smooth_scroll_delta.y);
-        if s != 0.0 {
-            *value = (*value + s.signum() * (hi - lo) / 100.0).clamp(lo, hi);
-        }
+    adjust(ui, &resp, value, range, reset.unwrap_or(lo));
+    if *value != before {
+        *value = (*value * 100.0).round() / 100.0;
     }
-    *value = (*value * 100.0).round() / 100.0;
+    resp.widget_info(|| egui::WidgetInfo::slider(resp.enabled(), (*value).into(), label));
+    focus_outline(ui, &resp, accent);
     if *value != before {
         resp.mark_changed();
     }
